@@ -102,6 +102,31 @@ may carry model paths). Declare only results that hold measured values; tsmc65's
 `native.json` holds stage verdicts and tool paths, so its contract fetches
 nothing.
 
+### Bounded sizing contracts and local-SLM profiles
+
+`"kind": "sizing"` enables bounded parameter-tuning contracts driven by local
+OpenAI-compatible RFT small language models (`worker/harness.py`,
+`SLM_PROFILES`). Local-SLM profiles are **refused** on `maintenance` and
+`diagnosis` contracts; they apply strictly to bounded sizing/tuning contracts
+where deterministic scope checks, explicit parameter bounds, protected oracles,
+tracked cluster gates, and `jobs/failure.py` failure reports stay enforced:
+
+| Profile | Default URL (env override) | Default Model (env override) | Precision | Intended Use |
+|---|---|---|---|---|
+| `edge-ollama-q8` | `http://127.0.0.1:11435/v1` (`WORKER_SLM_EDGE_URL`) | `slic-pvt60-q8` (`WORKER_SLM_EDGE_MODEL`) | `Q8_0` | Offline laptop AMD Radeon 890M (`Vulkan0`) |
+| `cluster-vllm-bf16` | `http://127.0.0.1:8028/v1` (`WORKER_SLM_CLUSTER_URL`) | `slic-grpo-pvt60` (`WORKER_SLM_CLUSTER_MODEL`) | `bfloat16` | Cluster batch `vLLM` endpoint |
+| `edge-flm` | `http://127.0.0.1:52625/v1` (`WORKER_SLM_FLM_URL`) | `qwen3.5:4b` (`WORKER_SLM_FLM_MODEL`) | `Q4_K` | Optional FastFlowLM NPU profile |
+
+Set `"model": "slic-zs"` to select the conservative zero-shot fallback model
+under high-budget hybrid sizing on unfamiliar topologies. A `"sizing"` block
+names `param_file` (must match `editable` and never match `protected`),
+`format` (`"json"` or `"spice_param"`), `protocol` (`"slic_xml"` or `"json"`),
+and finite `bounds` (`{param: [min, max]}`). After every edit, the controller
+runs a deterministic `sizing_bounds_check()` before executing any gate; any
+out-of-bounds edit stops with `stage="bounds"` and emits `failure.json` /
+`failure.md` (never silent pass). Any protected signoff gate failure stops with
+`cause="gate-fail"` and writes `failure.json` / `failure.md`.
+
 ### Blind replays and injected faults
 
 `"replay": {"fix": "<commit>", "oracle_files": [...], "shallow": false}` builds

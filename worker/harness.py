@@ -7,6 +7,7 @@ snapshots and return `file_edits` validated to remain strictly inside `cwd`.
 """
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -15,6 +16,271 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+
+#: Named local-SLM serving profiles (strictly for bounded `kind: "sizing"` contracts).
+SLM_PROFILES = {
+    "edge-ollama-q8": {
+        "base_url_env": "WORKER_SLM_EDGE_URL",
+        "default_base_url": "http://127.0.0.1:11435/v1",
+        "model_env": "WORKER_SLM_EDGE_MODEL",
+        "default_model": "slic-pvt60-q8",
+        "endpoint": "local",
+        "disclosure": "onsite-only",
+        "precision": "Q8_0",
+        "think_prefilled": True,
+    },
+    "cluster-vllm-bf16": {
+        "base_url_env": "WORKER_SLM_CLUSTER_URL",
+        "default_base_url": "http://127.0.0.1:8028/v1",
+        "model_env": "WORKER_SLM_CLUSTER_MODEL",
+        "default_model": "slic-grpo-pvt60",
+        "endpoint": "local",
+        "disclosure": "onsite-only",
+        "precision": "bfloat16",
+        "think_prefilled": True,
+    },
+    "edge-flm": {
+        "base_url_env": "WORKER_SLM_FLM_URL",
+        "default_base_url": "http://127.0.0.1:52625/v1",
+        "model_env": "WORKER_SLM_FLM_MODEL",
+        "default_model": "qwen3.5:4b",
+        "endpoint": "local",
+        "disclosure": "onsite-only",
+        "precision": "Q4_K",
+        "think_prefilled": True,
+    },
+}
+
+_ENG_SUFFIXES = (
+    ("meg", 1e6),
+    ("f", 1e-15),
+    ("p", 1e-12),
+    ("n", 1e-9),
+    ("u", 1e-6),
+    ("m", 1e-3),
+    ("k", 1e3),
+    ("g", 1e9),
+    ("t", 1e12),
+)
+_ENG_NUM_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(meg|[fpnumkgt])?$", re.I)
+_THINK_RE = re.compile(r"<think>(.*?)</think>", re.S | re.I)
+_ACTION_RE = re.compile(r"<action>(.*?)</action>", re.S | re.I)
+_ACT_PCT_RE = re.compile(
+    r"^\s*(increase|decrease)\s+(?:(@\d+)\s+)?([A-Za-z][A-Za-z0-9_]*)\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+))%\s*$",
+    re.I,
+)
+_ACT_SET_RE = re.compile(
+    r"^\s*set\s+(?:(@\d+)\s+)?([A-Za-z][A-Za-z0-9_]*)\s*=\s*(\S+)\s*$",
+    re.I,
+)
+_SPICE_ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\s]+)")
+
+
+def resolve_slm_profile(harness_cfg):
+    """Merge named SLM_PROFILES defaults -> env vars -> explicit contract fields."""
+    cfg = dict(harness_cfg or {})
+    pname = cfg.get("profile")
+    if pname is None:
+        return cfg
+    if pname not in SLM_PROFILES:
+        raise ValueError("unknown local-SLM profile %r (expected one of %s)"
+                         % (pname, ", ".join(sorted(SLM_PROFILES))))
+    spec = SLM_PROFILES[pname]
+    if not (cfg.get("base_url") or "").strip():
+        cfg["base_url"] = os.environ.get(spec["base_url_env"], "").strip() or spec["default_base_url"]
+    if not (cfg.get("model") or "").strip():
+        cfg["model"] = os.environ.get(spec["model_env"], "").strip() or spec["default_model"]
+    cfg.setdefault("endpoint", spec["endpoint"])
+    cfg.setdefault("disclosure", spec["disclosure"])
+    cfg.setdefault("think_prefilled", spec["think_prefilled"])
+    cfg.setdefault("precision", spec["precision"])
+    return cfg
+
+
+def parse_eng_number(raw):
+    """Parse a float or SPICE engineering-suffix string (f, p, n, u, m, k, meg, g, t)."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError("non-finite number: %r" % (raw,))
+        return val
+    if not isinstance(raw, str):
+        raise ValueError("expected numeric string, got %r" % (raw,))
+    m = _ENG_NUM_RE.match(raw.strip())
+    if not m:
+        raise ValueError("cannot parse engineering number %r" % (raw,))
+    base = float(m.group(1))
+    sfx = (m.group(2) or "").lower()
+    scale = 1.0
+    if sfx:
+        for name, mult in _ENG_SUFFIXES:
+            if sfx == name:
+                scale = mult
+                break
+    val = base * scale
+    if not math.isfinite(val):
+        raise ValueError("non-finite engineering number %r" % (raw,))
+    return val
+
+
+def format_eng_number(val):
+    """Format a float compactly with SPICE engineering suffixes."""
+    val = float(val)
+    if val == 0.0:
+        return "0"
+    av = abs(val)
+    for mult, sfx in ((1e9, "G"), (1e6, "Meg"), (1e3, "k"), (1.0, ""),
+                      (1e-3, "m"), (1e-6, "u"), (1e-9, "n"), (1e-12, "p"), (1e-15, "f")):
+        if av >= mult * 0.999999:
+            return "%.6g%s" % (val / mult, sfx)
+    return "%.6e" % val
+
+
+def _safe_rel_path(cwd, rel):
+    """Validate rel stays strictly inside cwd; return (norm_rel, abs_target, error_or_None)."""
+    if not isinstance(rel, str) or not rel.strip():
+        return None, None, "unsafe path: empty path"
+    if rel.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", rel):
+        return None, None, "unsafe path (absolute): %r" % (rel,)
+    norm = rel.replace("\\", "/")
+    parts = norm.split("/")
+    if ".." in parts or "." in parts or "" in parts:
+        return None, None, "unsafe path (traversal/non-normalized): %r" % (rel,)
+    real_root = os.path.realpath(cwd)
+    target = os.path.realpath(os.path.join(real_root, *parts))
+    if not (target == real_root or target.startswith(real_root + os.sep)):
+        return None, None, "unsafe path (escapes cwd): %r" % (rel,)
+    return norm, target, None
+
+
+def read_sizing_params(cwd, param_file, fmt="json"):
+    """Read bounded sizing parameters from json or spice_param file strictly inside cwd."""
+    _, target, err = _safe_rel_path(cwd, param_file)
+    if err:
+        raise ValueError(err)
+    with open(target, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    if fmt == "json":
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("sizing json param_file must contain a JSON object")
+        out = {}
+        for k, v in data.items():
+            out[str(k)] = parse_eng_number(v)
+        return out
+    if fmt == "spice_param":
+        out = {}
+        for line in text.splitlines():
+            s = line.strip()
+            if not s or s.startswith("*"):
+                continue
+            if s.lower().startswith(".param "):
+                body = s[7:].split("*")[0]
+                for m in _SPICE_ASSIGN_RE.finditer(body):
+                    out[m.group(1)] = parse_eng_number(m.group(2))
+        return out
+    raise ValueError("unsupported sizing format %r" % (fmt,))
+
+
+def write_sizing_params(cwd, param_file, fmt, params):
+    """Write updated sizing parameters back to param_file strictly inside cwd."""
+    norm, target, err = _safe_rel_path(cwd, param_file)
+    if err:
+        return None, err
+    if fmt == "json":
+        ordered = {k: float(params[k]) for k in sorted(params)}
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(ordered, indent=2) + "\n")
+        return norm, None
+    if fmt == "spice_param":
+        with open(target, "r", encoding="utf-8") as fh:
+            orig_lines = fh.read().splitlines()
+        new_lines = []
+        updated_keys = set()
+        for line in orig_lines:
+            stripped = line.lstrip()
+            if stripped.lower().startswith(".param ") and not stripped.startswith("*"):
+                def _repl(m):
+                    k = m.group(1)
+                    if k in params:
+                        updated_keys.add(k)
+                        return "%s=%.9g" % (k, float(params[k]))
+                    return m.group(0)
+                new_lines.append(_SPICE_ASSIGN_RE.sub(_repl, line))
+            else:
+                new_lines.append(line)
+        for k in sorted(params):
+            if k not in updated_keys:
+                new_lines.append(".param %s=%.9g" % (k, float(params[k])))
+        with open(target, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(new_lines) + "\n")
+        return norm, None
+    return None, "unsupported sizing format %r" % (fmt,)
+
+
+def parse_slic_actions(raw_text, current_params, handles=None):
+    """Parse SLIC `<action>` edits without clamping (controller enforces bounds).
+
+    Returns `(proposed_params, applied_descriptions, think_text, error_or_None)`.
+    """
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return dict(current_params), [], "", "empty response from SLM"
+    think_m = _THINK_RE.search(raw_text)
+    if think_m:
+        think_text = think_m.group(1).strip()
+    elif "</think>" in raw_text.lower():
+        think_text = re.split(r"</think>", raw_text, maxsplit=1, flags=re.I)[0].strip()
+    else:
+        think_text = ""
+    actions = [a.strip() for a in _ACTION_RE.findall(raw_text) if a.strip()]
+    if not actions:
+        return dict(current_params), [], think_text, "no <action>...</action> block found in SLM output"
+    proposed = dict(current_params)
+    applied = []
+    seen_params = set()
+    for act in actions:
+        m_pct = _ACT_PCT_RE.match(act)
+        m_set = _ACT_SET_RE.match(act) if not m_pct else None
+        if m_pct:
+            direction, handle, pname, pct_s = m_pct.group(1).lower(), m_pct.group(2), m_pct.group(3), m_pct.group(4)
+            pct = float(pct_s)
+            if not (0.0 < pct <= 500.0):
+                return dict(current_params), [], think_text, "percentage out of range (0, 500]: %r" % (act,)
+            if handles is not None and handle is not None:
+                allowed = handles.get(handle)
+                if allowed is None or pname not in allowed:
+                    return dict(current_params), [], think_text, "inadmissible handle/param in action: %r" % (act,)
+            if pname not in proposed:
+                return dict(current_params), [], think_text, "unknown parameter %r in action: %r" % (pname, act)
+            if pname in seen_params:
+                return dict(current_params), [], think_text, "duplicate parameter %r in same turn" % (pname,)
+            old_v = float(proposed[pname])
+            factor = (1.0 + pct / 100.0) if direction == "increase" else (1.0 - pct / 100.0)
+            new_v = old_v * factor
+            proposed[pname] = new_v
+            seen_params.add(pname)
+            applied.append("%s %s %s %.4g%% (%.4g -> %.4g)" % (direction, handle or "", pname, pct, old_v, new_v))
+        elif m_set:
+            handle, pname, val_s = m_set.group(1), m_set.group(2), m_set.group(3)
+            if handles is not None and handle is not None:
+                allowed = handles.get(handle)
+                if allowed is None or pname not in allowed:
+                    return dict(current_params), [], think_text, "inadmissible handle/param in action: %r" % (act,)
+            try:
+                new_v = parse_eng_number(val_s)
+            except ValueError as exc:
+                return dict(current_params), [], think_text, str(exc)
+            if pname in seen_params:
+                return dict(current_params), [], think_text, "duplicate parameter %r in same turn" % (pname,)
+            old_v = proposed.get(pname)
+            proposed[pname] = new_v
+            seen_params.add(pname)
+            applied.append("set %s %s=%s (old=%s)" % (handle or "", pname, format_eng_number(new_v),
+                                                      format_eng_number(old_v) if old_v is not None else "new"))
+        else:
+            return dict(current_params), [], think_text, "unrecognized <action> syntax: %r" % (act,)
+    return proposed, applied, think_text, None
 
 PROPOSAL = {
     "type": "object",
@@ -123,7 +389,7 @@ def _token_total(obj):
     return None
 
 
-def _openai_chat(harness_cfg, messages, model, timeout, json_mode=False):
+def _openai_chat(harness_cfg, messages, model, timeout, json_mode=False, temperature=0):
     cfg = harness_cfg or {}
     base_url = cfg.get("base_url") or os.environ.get("WORKER_OPENAI_BASE_URL") or ""
     if not base_url.strip():
@@ -133,7 +399,7 @@ def _openai_chat(harness_cfg, messages, model, timeout, json_mode=False):
     payload = {
         "model": model or cfg.get("model") or "default",
         "messages": messages,
-        "temperature": 0,
+        "temperature": temperature,
         "max_tokens": int(cfg.get("max_tokens") or 4096),
     }
     if json_mode:
@@ -168,6 +434,12 @@ def _openai_chat(harness_cfg, messages, model, timeout, json_mode=False):
     if choices and isinstance(choices[0], dict):
         msg = choices[0].get("message") or {}
         content = msg.get("content") or ""
+        if not json_mode:
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+            if reasoning and "<think>" not in content.lower():
+                content = "<think>\n%s\n</think>\n%s" % (reasoning, content)
+            elif reasoning and not content.lstrip().lower().startswith("<think>"):
+                content = "%s\n%s" % (reasoning, content)
     return _scrub_secret(content, secret), _token_total(data), data
 
 
@@ -178,20 +450,11 @@ def _apply_file_edits(cwd, file_edits):
     """
     if not isinstance(file_edits, dict):
         return [], "file_edits must be an object mapping relative path to full text"
-    real_root = os.path.realpath(cwd)
     validated = []
     for rel, content in file_edits.items():
-        if not isinstance(rel, str) or not rel.strip():
-            return [], "unsafe file_edits path: empty path"
-        if rel.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", rel):
-            return [], "unsafe file_edits path (absolute): %r" % (rel,)
-        norm = rel.replace("\\", "/")
-        parts = norm.split("/")
-        if ".." in parts or "." in parts or "" in parts:
-            return [], "unsafe file_edits path (traversal/non-normalized): %r" % (rel,)
-        target = os.path.realpath(os.path.join(real_root, *parts))
-        if not (target == real_root or target.startswith(real_root + os.sep)):
-            return [], "unsafe file_edits path (escapes cwd): %r" % (rel,)
+        norm, target, err = _safe_rel_path(cwd, rel)
+        if err:
+            return [], err.replace("unsafe path", "unsafe file_edits path", 1)
         if not isinstance(content, str):
             return [], "unsafe file_edits content for %r (expected string)" % (rel,)
         validated.append((norm, target, content))
@@ -324,7 +587,61 @@ def run(name, prompt, cwd, budget_usd, timeout, record_dir, model=None, transcri
     result = dict(ok=False, proposal=None, cost_usd=None, turns=None, tokens=None,
                   seconds=None, error=None, raw=raw)
     if name == "openai-compat":
-        cfg = harness_cfg or {}
+        cfg = resolve_slm_profile(harness_cfg)
+        sizing = cfg.get("_sizing")
+        if sizing and sizing.get("protocol", "slic_xml") == "slic_xml":
+            pfile = sizing["param_file"]
+            pfmt = sizing.get("format", "json")
+            sys_msg = sizing.get("_system_prompt") or (
+                "You are an expert analog/mixed-signal circuit designer. "
+                "Output reasoning inside <think>...</think> followed by one or more "
+                "<action>increase|decrease @handle param_name pct%</action> tags only."
+            )
+            temp = float(cfg.get("temperature") if cfg.get("temperature") is not None else 0.2)
+            try:
+                cur_params = read_sizing_params(cwd, pfile, pfmt)
+                content, tokens, data = _openai_chat(
+                    cfg,
+                    [{"role": "system", "content": sys_msg}, {"role": "user", "content": prompt}],
+                    model=model,
+                    timeout=timeout,
+                    json_mode=False,
+                    temperature=temp,
+                )
+                with open(raw, "w", encoding="utf-8") as out:
+                    out.write(json.dumps({"model": data.get("model"), "usage": data.get("usage"),
+                                          "content": content}, sort_keys=True) + "\n")
+                result["tokens"] = tokens
+                result["turns"] = 1
+                result["seconds"] = round(time.time() - start, 1)
+                proposed, applied, think_text, parse_err = parse_slic_actions(
+                    content, cur_params, handles=sizing.get("handles"))
+                if parse_err:
+                    result["error"] = parse_err
+                    return result
+                norm_p, w_err = write_sizing_params(cwd, pfile, pfmt, proposed)
+                if w_err:
+                    result["error"] = w_err
+                    return result
+                obs_lines = ["Applied %s" % a for a in applied]
+                hyp_lines = [think_text.splitlines()[0][:240]] if think_text else []
+                result["proposal"] = {
+                    "action": "patch",
+                    "summary": "Updated %s: %s" % (norm_p, "; ".join(applied)),
+                    "observations": obs_lines,
+                    "hypotheses": hyp_lines,
+                    "files_changed": [norm_p],
+                    "stop_reason": "",
+                    "question": "",
+                    "experiment_gate": "",
+                    "experiment_parameters": "",
+                }
+                result["ok"] = True
+                return result
+            except Exception as exc:  # noqa: BLE001
+                result["seconds"] = round(time.time() - start, 1)
+                result["error"] = str(exc)
+                return result
         req_keys = ", ".join(PROPOSAL["required"])
         sys_msg = (
             "Reply with ONLY a single JSON object containing all required keys: " + req_keys + ". "
@@ -332,6 +649,11 @@ def run(name, prompt, cwd, budget_usd, timeout, record_dir, model=None, transcri
             "When action is \"patch\", include \"file_edits\": {\"relative/path\": \"full file content\"} "
             "for every edited file inside the repository."
         )
+        if sizing:
+            sys_msg += (
+                " Or include \"param_updates\": {\"param_name\": number} to update %s directly."
+                % sizing["param_file"]
+            )
         user_msg = prompt
         snapshots = cfg.get("_editable_files") or {}
         if snapshots:
@@ -355,6 +677,7 @@ def run(name, prompt, cwd, budget_usd, timeout, record_dir, model=None, transcri
             result["seconds"] = round(time.time() - start, 1)
             prop = _extract_json_object(content)
             file_edits = prop.pop("file_edits", None)
+            param_updates = prop.pop("param_updates", None)
             if prop.get("action") == "patch" and file_edits is not None:
                 applied, edit_err = _apply_file_edits(cwd, file_edits)
                 if edit_err:
@@ -362,6 +685,24 @@ def run(name, prompt, cwd, budget_usd, timeout, record_dir, model=None, transcri
                     return result
                 if applied and not prop.get("files_changed"):
                     prop["files_changed"] = applied
+            if prop.get("action") == "patch" and param_updates is not None:
+                if not sizing:
+                    result["error"] = "param_updates is only allowed on kind='sizing' contracts"
+                    return result
+                if not isinstance(param_updates, dict):
+                    result["error"] = "param_updates must be a JSON object"
+                    return result
+                pfile = sizing["param_file"]
+                pfmt = sizing.get("format", "json")
+                cur_params = read_sizing_params(cwd, pfile, pfmt)
+                for k, v in param_updates.items():
+                    cur_params[str(k)] = parse_eng_number(v)
+                norm_p, w_err = write_sizing_params(cwd, pfile, pfmt, cur_params)
+                if w_err:
+                    result["error"] = w_err
+                    return result
+                if norm_p not in (prop.get("files_changed") or []):
+                    prop["files_changed"] = list(prop.get("files_changed") or []) + [norm_p]
             result["proposal"] = prop
         except Exception as exc:  # noqa: BLE001
             result["seconds"] = round(time.time() - start, 1)

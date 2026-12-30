@@ -97,7 +97,8 @@ def load_contract(path):
     for key in ("id", "kind", "goal", "repo", "editable", "gates", "budget"):
         require(key in c, "contract needs %r" % key)
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", c["id"]) is not None, "invalid contract id")
-    require(c["kind"] in ("maintenance", "diagnosis"), "kind is maintenance or diagnosis")
+    require(c["kind"] in ("maintenance", "diagnosis", "sizing"),
+            "kind is maintenance, diagnosis, or sizing")
     require(os.path.isdir(os.path.join(c["repo"], ".git")) or os.path.isfile(os.path.join(c["repo"], ".git")),
             "repo must be a git checkout")
     require(isinstance(c["editable"], list) and c["editable"], "editable globs required")
@@ -179,6 +180,18 @@ def load_contract(path):
     b.setdefault("per_round_usd", 2.0)
     require(1 <= b["rounds"] <= 10, "rounds 1..10")
     h = c.setdefault("harness", {})
+    explicit_name = "name" in h
+    if h.get("profile") is not None:
+        require(h["profile"] in harness_module.SLM_PROFILES,
+                "harness profile must be one of " + ", ".join(sorted(harness_module.SLM_PROFILES)))
+        require(c["kind"] == "sizing",
+                "local-SLM backend profiles are restricted strictly to kind='sizing' contracts")
+        if not explicit_name:
+            h["name"] = "openai-compat"
+        require(h["name"] == "openai-compat",
+                "local-SLM profile requires harness name 'openai-compat'")
+        h = harness_module.resolve_slm_profile(h)
+        c["harness"] = h
     h.setdefault("name", "claude")
     require(h["name"] in ("claude", "codex", "gemini", "openai-compat"),
             "harness is claude, codex, gemini, or openai-compat")
@@ -204,6 +217,54 @@ def load_contract(path):
     if h.get("disclosure") is not None:
         require(h["disclosure"] in DISCLOSURE_TIERS,
                 "harness disclosure must be one of " + ", ".join(DISCLOSURE_TIERS))
+    if c["kind"] == "sizing":
+        sz = c.get("sizing")
+        require(isinstance(sz, dict), "kind='sizing' requires a 'sizing' object")
+        pfile = sz.get("param_file")
+        require(isinstance(pfile, str) and pfile.strip(),
+                "sizing.param_file must be a non-empty relative path")
+        require(not pfile.startswith(("/", "\\")) and not re.match(r"^[A-Za-z]:", pfile)
+                and ".." not in pfile.replace("\\", "/").split("/"),
+                "sizing.param_file must be a relative path inside the repository")
+        norm_pf = pfile.replace("\\", "/")
+        sz["param_file"] = norm_pf
+        require(matches(norm_pf, c["editable"]),
+                "sizing.param_file %r must match editable globs" % norm_pf)
+        require(not matches(norm_pf, c["protected"]),
+                "sizing.param_file %r must not match protected globs" % norm_pf)
+        bounds = sz.get("bounds")
+        require(isinstance(bounds, dict) and bounds,
+                "sizing.bounds must be a non-empty object mapping param -> [min, max]")
+        parsed_bounds = {}
+        for pname, pair in bounds.items():
+            require(isinstance(pair, list) and len(pair) == 2,
+                    "sizing.bounds[%r] must be [min, max]" % pname)
+            try:
+                lo = harness_module.parse_eng_number(pair[0])
+                hi = harness_module.parse_eng_number(pair[1])
+            except ValueError as exc:
+                raise Refusal("invalid sizing.bounds[%r]: %s" % (pname, exc))
+            require(lo < hi, "sizing.bounds[%r] requires min < max" % pname)
+            parsed_bounds[str(pname)] = [lo, hi]
+        sz["bounds"] = parsed_bounds
+        sz.setdefault("format", "json")
+        require(sz["format"] in ("json", "spice_param"),
+                "sizing.format must be 'json' or 'spice_param'")
+        sz.setdefault("protocol", "slic_xml")
+        require(sz["protocol"] in ("slic_xml", "json"),
+                "sizing.protocol must be 'slic_xml' or 'json'")
+        sz.setdefault("corner_mode", "none")
+        require(sz["corner_mode"] in ("none", "pvt"),
+                "sizing.corner_mode must be 'none' or 'pvt'")
+        if sz.get("handles") is not None:
+            require(isinstance(sz["handles"], dict)
+                    and all(isinstance(k, str) and isinstance(v, list) for k, v in sz["handles"].items()),
+                    "sizing.handles must map '@handle' -> [param_names]")
+        sz.setdefault("topology_name", c["id"])
+        sz.setdefault("process", "unspecified")
+        sz.setdefault("circuit_class", "analog")
+    elif "sizing" in c:
+        raise Refusal("'sizing' block is only allowed when kind='sizing'")
     return c
 
 
@@ -661,8 +722,103 @@ class Run:
             total += len(raw)
         return files
 
+    def sizing_bounds_check(self):
+        """Deterministically verify sizing.param_file stays strictly inside declared bounds."""
+        sz = self.c["sizing"]
+        bounds = sz["bounds"]
+        try:
+            params = harness_module.read_sizing_params(self.wt, sz["param_file"], sz["format"])
+        except Exception as exc:  # noqa: BLE001
+            return "failed to read sizing param_file %s: %s" % (sz["param_file"], exc)
+        unknown = sorted(k for k in params if k not in bounds)
+        if unknown:
+            return "unknown parameter(s) outside sizing.bounds: " + ", ".join(unknown)
+        for pname, (lo, hi) in sorted(bounds.items()):
+            if pname not in params:
+                return "missing bounded parameter %s in %s" % (pname, sz["param_file"])
+            val = params[pname]
+            if not (lo <= val <= hi):
+                return ("parameter %s=%s out of bounds [%s, %s]"
+                        % (pname, harness_module.format_eng_number(val),
+                           harness_module.format_eng_number(lo),
+                           harness_module.format_eng_number(hi)))
+        return None
+
+    def _sizing_system_prompt(self):
+        sz = self.c["sizing"]
+        handles = sz.get("handles") or {"@1": sorted(sz["bounds"])}
+        id_parts = ["%s=%s" % (h, h.lstrip("@")) for h in sorted(handles)]
+        conn_lines = ["%s(%s): %s" % (h, h.lstrip("@"), " ".join(ps)) for h, ps in sorted(handles.items())]
+        return "\n".join([
+            "You are an expert analog/mixed-signal circuit designer. Use the following circuit structure:",
+            "",
+            "<GRAPH_INFO>",
+            "TOPOLOGY_NAME: %s" % sz.get("topology_name", self.c["id"]),
+            "PROCESS: %s" % sz.get("process", "unspecified"),
+            "CIRCUIT_CLASS: %s" % sz.get("circuit_class", "analog"),
+            "</GRAPH_INFO>",
+            "<GRAPH_NODE_IDMAP>",
+            "type=device: " + " ".join(id_parts),
+            "</GRAPH_NODE_IDMAP>",
+            "<GRAPH_CONNECTIONS>",
+            *conn_lines,
+            "</GRAPH_CONNECTIONS>",
+        ])
+
+    def _sizing_prompt(self, last_gates):
+        c = self.c
+        sz = c["sizing"]
+        bounds = sz["bounds"]
+        handles = sz.get("handles") or {"@1": sorted(bounds)}
+        try:
+            cur_params = harness_module.read_sizing_params(self.wt, sz["param_file"], sz["format"])
+        except Exception:
+            cur_params = {}
+        perf_parts = []
+        for g in (last_gates or []):
+            status = "PASS" if g["passed"] else "FAIL"
+            tail = (g.get("tail") or "").strip().replace("\n", " ")[:400]
+            perf_parts.append("<%s>%s%s</%s>" % (
+                g["name"], status, (": " + tail) if (not g["passed"] and tail) else "", g["name"]))
+        feat_lines = []
+        valid_lines = []
+        ex_h, ex_p = "@1", sorted(bounds)[0]
+        for h in sorted(handles):
+            ps = sorted(p for p in handles[h] if p in bounds)
+            if not ps:
+                continue
+            p_vals = " ".join("%s=%s" % (p, harness_module.format_eng_number(cur_params[p]))
+                              if p in cur_params else "%s=?" % p for p in ps)
+            feat_lines.append("%s id=%s %s" % (h, h.lstrip("@"), p_vals))
+            b_strs = ["%s [%s, %s]" % (p, harness_module.format_eng_number(bounds[p][0]),
+                                       harness_module.format_eng_number(bounds[p][1])) for p in ps]
+            valid_lines.append("%s: %s" % (h, ", ".join(b_strs)))
+            ex_h, ex_p = h, ps[0]
+        return "\n".join([
+            "Step %d/%d." % (len(self.rounds) + 1, c["budget"]["rounds"]),
+            "Your goal is: %s" % c["goal"],
+            "Corner mode: %s." % sz.get("corner_mode", "none"),
+            "Current performance: <PERFORMANCE>%s</PERFORMANCE>" % "".join(perf_parts),
+            "<FEATURES>",
+            *feat_lines,
+            "</FEATURES>",
+            "<VALID_ACTIONS>",
+            "Action format: <action>increase|decrease <target_handle> <param_name> <percentage>%</action>",
+            "  Example: <action>increase %s %s 15%%</action>" % (ex_h, ex_p),
+            "Percentage range: 1-500% (each parameter may appear at most once per turn; do not repeat the same action).",
+            "Bounds rule: keep every updated parameter value strictly within its listed [min, max] range.",
+            "Allowed valid target handles and parameter bounds:",
+            *valid_lines,
+            "</VALID_ACTIONS>",
+            "1. Reasoning Phase: Enclose your reasoning process within <think> </think> tags.",
+            "2. Action Phase: Propose one or more admissible actions. Enclose each complete action strictly within <action> </action> tags.",
+            "CRITICAL: Do not generate any text after the </action> tag.",
+        ])
+
     def prompt(self, last_gates):
         c = self.c
+        if c["kind"] == "sizing" and c["sizing"].get("protocol", "slic_xml") == "slic_xml":
+            return self._sizing_prompt(last_gates)
         lines = []
         if getattr(self, "skill_text", ""):
             lines += [self.skill_text.rstrip(), "", "---", ""]
@@ -787,6 +943,8 @@ class Run:
         if sb:
             outcome["skill_role"] = sb["role"]
             outcome["skill_bundle_sha256"] = sb["skill_bundle_sha256"]
+        if self.c["harness"].get("profile"):
+            outcome["harness_profile"] = self.c["harness"]["profile"]
         with open(os.path.join(self.dir, "outcome.json"), "w", encoding="utf-8") as fh:
             json.dump(outcome, fh, indent=1, sort_keys=True)
 
@@ -1001,7 +1159,13 @@ class Run:
             if self.harness is harness_module.run:
                 h_cfg = dict(h)
                 if h["name"] == "openai-compat":
-                    h_cfg["_editable_files"] = self._editable_snapshots()
+                    if self.c["kind"] == "sizing":
+                        sz_cfg = dict(self.c["sizing"])
+                        if sz_cfg.get("protocol", "slic_xml") == "slic_xml":
+                            sz_cfg["_system_prompt"] = self._sizing_system_prompt()
+                        h_cfg["_sizing"] = sz_cfg
+                    else:
+                        h_cfg["_editable_files"] = self._editable_snapshots()
                 kw["harness_cfg"] = h_cfg
             # A replay records Claude's tool calls too, so the audit can read them.
             out = self.harness(*args, **kw) if kw else self.harness(*args)
@@ -1031,6 +1195,12 @@ class Run:
             if violation:
                 entry["outcome"] = "scope violation"
                 return self.fail("scope", violation, last)
+            if self.c["kind"] == "sizing":
+                b_err = self.sizing_bounds_check()
+                if b_err:
+                    self.log("bounds", violation=b_err)
+                    entry["outcome"] = "bounds violation"
+                    return self.fail("bounds", b_err, last)
             digest = hashlib.sha256(diff.encode("utf-8")).hexdigest()
             if digest in self.diffs:
                 entry["outcome"] = "repeated diff"
@@ -1056,6 +1226,8 @@ class Run:
         sb = getattr(self, "skill_bundle", None)
         if sb:
             facts["skill_bundle"] = sb
+        if self.c["harness"].get("profile"):
+            facts["harness_profile"] = self.c["harness"]["profile"]
         if self.c["replay"]:
             # Written only now, after the last round: the worker must never find it.
             oracle = self.c["replay"]["oracle_files"]
