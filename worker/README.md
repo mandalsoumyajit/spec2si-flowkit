@@ -121,6 +121,17 @@ tracked cluster gates, and `jobs/failure.py` failure reports stay enforced:
 
 Bounded single-module RTL repair contracts (`"kind": "maintenance"` with an `"rtl"` block: `dut_file`, optional `module_name`, `protocol: "rtl_xml"`, `spec_summary`) also accept local-SLM profiles using `<think>...</think><rtl>...</rtl>` output validated against module boundary and anti-cheat DUT rules (`$finish`/`$stop`/`$fatal`/`$exit`/`force`/`release` refused). Plain `maintenance` and `diagnosis` contracts continue to refuse local-SLM profiles.
 
+### 2-tier local-first hybrid escalation (`harness.fallback`)
+
+An `openai-compat` contract may declare an optional `harness.fallback` object
+with `after_rounds` (`1 <= after_rounds < budget.rounds`), `base_url`, `model`,
+and optional `endpoint`, `disclosure`, `protocol`, `max_tokens`, `round_timeout`,
+and `api_key_file`/`api_key_env`. Rounds `1..after_rounds` run on the primary
+local 4B endpoint; only unresolved failures automatically escalate to the
+fallback endpoint (e.g. on-premises BNL BRAIN `gpt-oss-120b`), logging an
+`escalate` ledger event and recording `escalated`, `primary_rounds`,
+`fallback_rounds`, and `fallback_model` in `outcome.json`.
+
 Set `"model": "slic-zs"` to select the conservative zero-shot fallback model
 under high-budget hybrid sizing on unfamiliar topologies. A `"sizing"` block
 names `param_file` (must match `editable` and never match `protected`),

@@ -246,6 +246,47 @@ def load_contract(path):
     if h.get("disclosure") is not None:
         require(h["disclosure"] in DISCLOSURE_TIERS,
                 "harness disclosure must be one of " + ", ".join(DISCLOSURE_TIERS))
+    if h.get("fallback") is not None:
+        fb = h["fallback"]
+        require(isinstance(fb, dict), "harness.fallback must be an object")
+        require(h["name"] == "openai-compat",
+                "harness.fallback is supported only when primary harness is 'openai-compat'")
+        after = fb.get("after_rounds")
+        require(isinstance(after, int) and not isinstance(after, bool) and 1 <= after < b["rounds"],
+                "harness.fallback.after_rounds must be an int with 1 <= after_rounds < budget.rounds")
+        fb.setdefault("name", "openai-compat")
+        require(fb["name"] == "openai-compat", "harness.fallback.name must be 'openai-compat'")
+        fb_url = fb.get("base_url") or ""
+        require(isinstance(fb_url, str) and fb_url.strip(),
+                "harness.fallback requires non-empty base_url")
+        fb_model = fb.get("model") or ""
+        require(isinstance(fb_model, str) and fb_model.strip(),
+                "harness.fallback requires non-empty model")
+        fb_low = fb_url.lower()
+        fb_def_ep = "local" if ("127.0.0.1" in fb_low or "localhost" in fb_low) else "bnl-brain"
+        fb.setdefault("endpoint", fb_def_ep)
+        require(fb["endpoint"] in ENDPOINTS, "harness.fallback.endpoint must be one of " + ", ".join(ENDPOINTS))
+        if fb.get("disclosure") is not None:
+            require(fb["disclosure"] in DISCLOSURE_TIERS,
+                    "harness.fallback.disclosure must be one of " + ", ".join(DISCLOSURE_TIERS))
+        fb.setdefault("max_tokens", int(h.get("max_tokens") or 4096))
+        require(isinstance(fb["max_tokens"], int) and fb["max_tokens"] > 0,
+                "harness.fallback.max_tokens must be a positive integer")
+        fb.setdefault("round_timeout", int(h["round_timeout"]))
+        if c["kind"] == "sizing":
+            fb.setdefault("protocol", c.get("sizing", {}).get("protocol", "slic_xml"))
+            require(fb["protocol"] in ("slic_xml", "json"), "harness.fallback.protocol invalid for sizing")
+        elif c["kind"] == "maintenance" and isinstance(c.get("rtl"), dict):
+            fb.setdefault("protocol", c["rtl"].get("protocol", "rtl_xml"))
+            require(fb["protocol"] in ("rtl_xml", "json"), "harness.fallback.protocol invalid for rtl maintenance")
+        else:
+            fb.setdefault("protocol", "json")
+        if fb.get("api_key_file") is not None:
+            require(isinstance(fb["api_key_file"], str) and fb["api_key_file"].strip(),
+                    "harness.fallback.api_key_file must be a non-empty string")
+        if fb.get("api_key_env") is not None:
+            require(isinstance(fb["api_key_env"], str) and fb["api_key_env"].strip(),
+                    "harness.fallback.api_key_env must be a non-empty string")
     if c["kind"] == "sizing":
         sz = c.get("sizing")
         require(isinstance(sz, dict), "kind='sizing' requires a 'sizing' object")
@@ -338,6 +379,10 @@ class Run:
         self.baseline_reports = []
         self.skill_bundle = None
         self.skill_text = ""
+        self.escalated = False
+        self.primary_rounds = 0
+        self.fallback_rounds = 0
+        self.fallback_model = None
 
     # -- ledger ------------------------------------------------------------
     def log(self, event, **fields):
@@ -1010,6 +1055,12 @@ class Run:
             outcome["skill_bundle_sha256"] = sb["skill_bundle_sha256"]
         if self.c["harness"].get("profile"):
             outcome["harness_profile"] = self.c["harness"]["profile"]
+        if self.c["harness"].get("fallback") is not None:
+            outcome["escalated"] = bool(self.escalated)
+            outcome["primary_rounds"] = int(self.primary_rounds)
+            outcome["fallback_rounds"] = int(self.fallback_rounds)
+            if self.fallback_model:
+                outcome["fallback_model"] = self.fallback_model
         with open(os.path.join(self.dir, "outcome.json"), "w", encoding="utf-8") as fh:
             json.dump(outcome, fh, indent=1, sort_keys=True)
 
@@ -1217,20 +1268,40 @@ class Run:
             os.makedirs(record_dir)
             per_round = min(self.c["budget"]["per_round_usd"], max(0.5, self.c["budget"]["usd"] - self.cost))
             h = self.c["harness"]
-            args = (h["name"], self.prompt(last), self.wt, per_round, h["round_timeout"], record_dir, h.get("model"))
+            fb = h.get("fallback")
+            using_fb = bool(fb and (n > int(fb["after_rounds"]) or getattr(self, "_force_escalate", False)))
+            if using_fb:
+                if not self.escalated:
+                    self.escalated = True
+                    self.fallback_model = fb.get("model")
+                    self.diffs.clear()
+                    self.log("escalate", round=n, from_model=h.get("model"),
+                             to_model=fb.get("model"), to_endpoint=fb.get("endpoint"),
+                             reason="primary_stalled" if getattr(self, "_force_escalate", False) else "after_rounds")
+                self.fallback_rounds += 1
+                active_h = fb
+            else:
+                self.primary_rounds += 1
+                active_h = h
+            args = (active_h["name"], self.prompt(last), self.wt, per_round,
+                    active_h["round_timeout"], record_dir, active_h.get("model"))
             kw = {}
             if self.c["replay"]:
                 kw["transcript"] = True
             if self.harness is harness_module.run:
-                h_cfg = dict(h)
-                if h["name"] == "openai-compat":
+                h_cfg = dict(active_h)
+                if active_h["name"] == "openai-compat":
                     if self.c["kind"] == "sizing":
                         sz_cfg = dict(self.c["sizing"])
+                        if using_fb and fb.get("protocol"):
+                            sz_cfg["protocol"] = fb["protocol"]
                         if sz_cfg.get("protocol", "slic_xml") == "slic_xml":
                             sz_cfg["_system_prompt"] = self._sizing_system_prompt()
                         h_cfg["_sizing"] = sz_cfg
                     elif self.c["kind"] == "maintenance" and isinstance(self.c.get("rtl"), dict):
                         rtl_cfg = dict(self.c["rtl"])
+                        if using_fb and fb.get("protocol"):
+                            rtl_cfg["protocol"] = fb["protocol"]
                         if rtl_cfg.get("protocol", "rtl_xml") == "rtl_xml":
                             rtl_cfg["_system_prompt"] = self._rtl_system_prompt()
                         else:
@@ -1242,7 +1313,8 @@ class Run:
             # A replay records Claude's tool calls too, so the audit can read them.
             out = self.harness(*args, **kw) if kw else self.harness(*args)
             self.cost += out.get("cost_usd") or 0.0
-            entry = dict(round=n, proposal=out.get("proposal"), error=out.get("error"),
+            entry = dict(round=n, tier="fallback" if using_fb else "primary", model=active_h.get("model"),
+                         proposal=out.get("proposal"), error=out.get("error"),
                          cost_usd=out.get("cost_usd"), tokens=out.get("tokens"), seconds=out.get("seconds"))
             if self.c["replay"]:
                 entry["outside_paths"] = self.audit(out.get("raw"))
@@ -1275,6 +1347,10 @@ class Run:
                     return self.fail("bounds", b_err, last)
             digest = hashlib.sha256(diff.encode("utf-8")).hexdigest()
             if digest in self.diffs:
+                if fb and not using_fb:
+                    self._force_escalate = True
+                    entry["outcome"] = "repeated diff (escalating)"
+                    continue
                 entry["outcome"] = "repeated diff"
                 return self.fail("no-progress", "round %d repeated an earlier diff" % n, last)
             self.diffs.add(digest)
