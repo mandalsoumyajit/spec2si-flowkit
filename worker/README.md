@@ -116,6 +116,10 @@ tracked cluster gates, and `jobs/failure.py` failure reports stay enforced:
 | `edge-ollama-q8` | `http://127.0.0.1:11435/v1` (`WORKER_SLM_EDGE_URL`) | `slic-pvt60-q8` (`WORKER_SLM_EDGE_MODEL`) | `Q8_0` | Offline laptop AMD Radeon 890M (`Vulkan0`) |
 | `cluster-vllm-bf16` | `http://127.0.0.1:8028/v1` (`WORKER_SLM_CLUSTER_URL`) | `slic-grpo-pvt60` (`WORKER_SLM_CLUSTER_MODEL`) | `bfloat16` | Cluster batch `vLLM` endpoint |
 | `edge-flm` | `http://127.0.0.1:52625/v1` (`WORKER_SLM_FLM_URL`) | `qwen3.5:4b` (`WORKER_SLM_FLM_MODEL`) | `Q4_K` | Optional FastFlowLM NPU profile |
+| `edge-ollama-rtl-q8` | `http://127.0.0.1:11435/v1` (`WORKER_SLM_RTL_EDGE_URL`) | `slic-rtl-grpo-q8` (`WORKER_SLM_RTL_EDGE_MODEL`) | `Q8_0` | Offline laptop AMD Radeon 890M (`rtl_xml` maintenance) |
+| `cluster-vllm-rtl-bf16` | `http://127.0.0.1:8037/v1` (`WORKER_SLM_RTL_CLUSTER_URL`) | `slic-rtl-grpo` (`WORKER_SLM_RTL_CLUSTER_MODEL`) | `bfloat16` | Cluster batch `vLLM` endpoint (`rtl_xml` maintenance) |
+
+Bounded single-module RTL repair contracts (`"kind": "maintenance"` with an `"rtl"` block: `dut_file`, optional `module_name`, `protocol: "rtl_xml"`, `spec_summary`) also accept local-SLM profiles using `<think>...</think><rtl>...</rtl>` output validated against module boundary and anti-cheat DUT rules (`$finish`/`$stop`/`$fatal`/`$exit`/`force`/`release` refused). Plain `maintenance` and `diagnosis` contracts continue to refuse local-SLM profiles.
 
 Set `"model": "slic-zs"` to select the conservative zero-shot fallback model
 under high-budget hybrid sizing on unfamiliar topologies. A `"sizing"` block

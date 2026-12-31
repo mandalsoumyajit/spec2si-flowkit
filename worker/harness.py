@@ -49,6 +49,26 @@ SLM_PROFILES = {
         "precision": "Q4_K",
         "think_prefilled": True,
     },
+    "edge-ollama-rtl-q8": {
+        "base_url_env": "WORKER_SLM_RTL_EDGE_URL",
+        "default_base_url": "http://127.0.0.1:11435/v1",
+        "model_env": "WORKER_SLM_RTL_EDGE_MODEL",
+        "default_model": "slic-rtl-grpo-q8",
+        "endpoint": "local",
+        "disclosure": "onsite-only",
+        "precision": "Q8_0",
+        "think_prefilled": True,
+    },
+    "cluster-vllm-rtl-bf16": {
+        "base_url_env": "WORKER_SLM_RTL_CLUSTER_URL",
+        "default_base_url": "http://127.0.0.1:8037/v1",
+        "model_env": "WORKER_SLM_RTL_CLUSTER_MODEL",
+        "default_model": "slic-rtl-grpo",
+        "endpoint": "local",
+        "disclosure": "onsite-only",
+        "precision": "bfloat16",
+        "think_prefilled": True,
+    },
 }
 
 _ENG_SUFFIXES = (
@@ -65,6 +85,8 @@ _ENG_SUFFIXES = (
 _ENG_NUM_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(meg|[fpnumkgt])?$", re.I)
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.S | re.I)
 _ACTION_RE = re.compile(r"<action>(.*?)</action>", re.S | re.I)
+_RTL_RE = re.compile(r"<rtl>(.*?)</rtl>", re.S | re.I)
+_FORBIDDEN_DUT_RE = re.compile(r"\$(?:finish|stop|fatal|exit)\b|\bforce\b|\brelease\b", re.I)
 _ACT_PCT_RE = re.compile(
     r"^\s*(increase|decrease)\s+(?:(@\d+)\s+)?([A-Za-z][A-Za-z0-9_]*)\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+))%\s*$",
     re.I,
@@ -281,6 +303,37 @@ def parse_slic_actions(raw_text, current_params, handles=None):
         else:
             return dict(current_params), [], think_text, "unrecognized <action> syntax: %r" % (act,)
     return proposed, applied, think_text, None
+
+
+def parse_rtl_xml(raw_text, module_name, think_prefilled=True):
+    """Parse bounded `<think>...</think><rtl>...</rtl>` SystemVerilog repair output.
+
+    Enforces strict format, module boundary, and anti-cheat DUT guardrails.
+    Returns `(code_or_None, think_text, error_or_None)`.
+    """
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return None, "", "MALFORMED_XML: empty response from SLM"
+    text = raw_text
+    if think_prefilled and not text.lstrip().lower().startswith("<think>"):
+        text = "<think>\n" + text
+    think_m = _THINK_RE.search(text)
+    if not think_m:
+        return None, "", "MISSING_THINK_TAG: missing <think>...</think> block"
+    think_text = think_m.group(1).strip()
+    matches = list(_RTL_RE.finditer(text))
+    if not matches:
+        return None, think_text, "MALFORMED_XML: missing <rtl>...</rtl> block"
+    last_m = matches[-1]
+    if text[last_m.end():].strip():
+        return None, think_text, "TRAILING_TEXT: unexpected text after closing </rtl> tag"
+    code = last_m.group(1).strip() + "\n"
+    if not re.search(r"\bmodule\s+%s\b" % re.escape(module_name), code):
+        return None, think_text, "MISSING_MODULE: expected module %r" % (module_name,)
+    if "endmodule" not in code:
+        return None, think_text, "MISSING_ENDMODULE: missing endmodule keyword"
+    if _FORBIDDEN_DUT_RE.search(code):
+        return None, think_text, "FORBIDDEN_DUT_CONSTRUCT: DUT must not contain $finish/$stop/$fatal/$exit/force/release"
+    return code, think_text, None
 
 PROPOSAL = {
     "type": "object",
@@ -631,6 +684,59 @@ def run(name, prompt, cwd, budget_usd, timeout, record_dir, model=None, transcri
                     "observations": obs_lines,
                     "hypotheses": hyp_lines,
                     "files_changed": [norm_p],
+                    "stop_reason": "",
+                    "question": "",
+                    "experiment_gate": "",
+                    "experiment_parameters": "",
+                }
+                result["ok"] = True
+                return result
+            except Exception as exc:  # noqa: BLE001
+                result["seconds"] = round(time.time() - start, 1)
+                result["error"] = str(exc)
+                return result
+        rtl = cfg.get("_rtl")
+        if rtl and rtl.get("protocol", "rtl_xml") == "rtl_xml":
+            sys_msg = rtl.get("_system_prompt") or (
+                "You are an expert ASIC RTL designer. Fix the single SystemVerilog module to satisfy "
+                "its specification and pass the independent protected testbench. Do not use simulation "
+                "control directives ($finish/$stop/$fatal/force) inside the DUT."
+            )
+            temp = float(cfg.get("temperature") if cfg.get("temperature") is not None else 0.2)
+            try:
+                content, tokens, data = _openai_chat(
+                    cfg,
+                    [{"role": "system", "content": sys_msg}, {"role": "user", "content": prompt}],
+                    model=model,
+                    timeout=timeout,
+                    json_mode=False,
+                    temperature=temp,
+                )
+                with open(raw, "w", encoding="utf-8") as out:
+                    out.write(json.dumps({"model": data.get("model"), "usage": data.get("usage"),
+                                          "content": content}, sort_keys=True) + "\n")
+                result["tokens"] = tokens
+                result["turns"] = 1
+                result["seconds"] = round(time.time() - start, 1)
+                code, think_text, parse_err = parse_rtl_xml(
+                    content,
+                    rtl["module_name"],
+                    think_prefilled=bool(cfg.get("think_prefilled", True)),
+                )
+                if parse_err:
+                    result["error"] = parse_err
+                    return result
+                applied, edit_err = _apply_file_edits(cwd, {rtl["dut_file"]: code})
+                if edit_err:
+                    result["error"] = edit_err
+                    return result
+                hyp_lines = [think_text.splitlines()[0][:240]] if think_text else []
+                result["proposal"] = {
+                    "action": "patch",
+                    "summary": "Updated %s (%s) via <rtl> adapter" % (rtl["dut_file"], rtl["module_name"]),
+                    "observations": ["Applied validated <rtl> module %s (%d bytes)" % (rtl["module_name"], len(code))],
+                    "hypotheses": hyp_lines,
+                    "files_changed": applied,
                     "stop_reason": "",
                     "question": "",
                     "experiment_gate": "",

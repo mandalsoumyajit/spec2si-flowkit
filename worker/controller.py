@@ -179,13 +179,42 @@ def load_contract(path):
     b.setdefault("minutes", 60)
     b.setdefault("per_round_usd", 2.0)
     require(1 <= b["rounds"] <= 10, "rounds 1..10")
+    if "rtl" in c:
+        require(c["kind"] == "maintenance", "'rtl' block is only allowed when kind='maintenance'")
+        rtl = c["rtl"]
+        require(isinstance(rtl, dict), "'rtl' must be an object")
+        dfile = rtl.get("dut_file")
+        require(isinstance(dfile, str) and dfile.strip(),
+                "rtl.dut_file must be a non-empty relative path")
+        require(not dfile.startswith(("/", "\\")) and not re.match(r"^[A-Za-z]:", dfile)
+                and ".." not in dfile.replace("\\", "/").split("/"),
+                "rtl.dut_file must be a relative path inside the repository")
+        norm_df = dfile.replace("\\", "/")
+        rtl["dut_file"] = norm_df
+        require(matches(norm_df, c["editable"]),
+                "rtl.dut_file %r must match editable globs" % norm_df)
+        require(not matches(norm_df, c["protected"]),
+                "rtl.dut_file %r must not match protected globs" % norm_df)
+        rtl.setdefault("module_name", os.path.splitext(os.path.basename(norm_df))[0])
+        require(isinstance(rtl["module_name"], str)
+                and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", rtl["module_name"]) is not None,
+                "rtl.module_name must be a valid SystemVerilog identifier")
+        rtl.setdefault("protocol", "rtl_xml")
+        require(rtl["protocol"] in ("rtl_xml", "json"),
+                "rtl.protocol must be 'rtl_xml' or 'json'")
+        rtl.setdefault("spec_summary", c["goal"])
     h = c.setdefault("harness", {})
     explicit_name = "name" in h
     if h.get("profile") is not None:
         require(h["profile"] in harness_module.SLM_PROFILES,
                 "harness profile must be one of " + ", ".join(sorted(harness_module.SLM_PROFILES)))
-        require(c["kind"] == "sizing",
-                "local-SLM backend profiles are restricted strictly to kind='sizing' contracts")
+        allow_slm = (
+            c["kind"] == "sizing"
+            or (c["kind"] == "maintenance" and isinstance(c.get("rtl"), dict)
+                and c["rtl"].get("protocol", "rtl_xml") == "rtl_xml")
+        )
+        require(allow_slm,
+                "local-SLM backend profiles are restricted strictly to kind='sizing' or bounded rtl_xml maintenance contracts")
         if not explicit_name:
             h["name"] = "openai-compat"
         require(h["name"] == "openai-compat",
@@ -815,10 +844,46 @@ class Run:
             "CRITICAL: Do not generate any text after the </action> tag.",
         ])
 
+    def _rtl_system_prompt(self):
+        return (
+            "You are an expert ASIC RTL designer. Fix the single SystemVerilog module to satisfy "
+            "its specification and pass the independent protected testbench. Do not use simulation "
+            "control directives ($finish/$stop/$fatal/force) inside the DUT."
+        )
+
+    def _rtl_prompt(self, last_gates):
+        c = self.c
+        rtl = c["rtl"]
+        dut_path = os.path.join(self.wt, *rtl["dut_file"].split("/"))
+        try:
+            with open(dut_path, "r", encoding="utf-8", errors="replace") as fh:
+                dut_src = fh.read().strip()
+        except OSError:
+            dut_src = ""
+        err_parts = []
+        for g in (last_gates or []):
+            if not g["passed"]:
+                tail = (g.get("tail") or "").strip()[-1500:]
+                err_parts.append("%s FAIL:\n%s" % (g["name"], tail))
+        err_block = ("\n<LAST_ERROR>\n%s\n</LAST_ERROR>\n" % "\n".join(err_parts)) if err_parts else ""
+        return "\n".join([
+            "Step %d/%d. Task: %s (%s)" % (len(self.rounds) + 1, c["budget"]["rounds"], c["id"], rtl["module_name"]),
+            "SPEC: %s" % rtl.get("spec_summary", c["goal"]),
+            err_block,
+            "<CURRENT_DUT>",
+            dut_src,
+            "</CURRENT_DUT>",
+            "1. Reasoning Phase: Enclose your diagnosis inside <think> </think> tags.",
+            "2. Patch Phase: Output the full corrected module inside <rtl> </rtl> tags.",
+            "CRITICAL: Do not emit any text after the closing </rtl> tag.",
+        ])
+
     def prompt(self, last_gates):
         c = self.c
         if c["kind"] == "sizing" and c["sizing"].get("protocol", "slic_xml") == "slic_xml":
             return self._sizing_prompt(last_gates)
+        if c["kind"] == "maintenance" and isinstance(c.get("rtl"), dict) and c["rtl"].get("protocol", "rtl_xml") == "rtl_xml":
+            return self._rtl_prompt(last_gates)
         lines = []
         if getattr(self, "skill_text", ""):
             lines += [self.skill_text.rstrip(), "", "---", ""]
@@ -1164,6 +1229,13 @@ class Run:
                         if sz_cfg.get("protocol", "slic_xml") == "slic_xml":
                             sz_cfg["_system_prompt"] = self._sizing_system_prompt()
                         h_cfg["_sizing"] = sz_cfg
+                    elif self.c["kind"] == "maintenance" and isinstance(self.c.get("rtl"), dict):
+                        rtl_cfg = dict(self.c["rtl"])
+                        if rtl_cfg.get("protocol", "rtl_xml") == "rtl_xml":
+                            rtl_cfg["_system_prompt"] = self._rtl_system_prompt()
+                        else:
+                            h_cfg["_editable_files"] = self._editable_snapshots()
+                        h_cfg["_rtl"] = rtl_cfg
                     else:
                         h_cfg["_editable_files"] = self._editable_snapshots()
                 kw["harness_cfg"] = h_cfg
