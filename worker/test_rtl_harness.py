@@ -280,6 +280,148 @@ class TestRtlXmlHarness(unittest.TestCase):
         self.assertEqual("gate-fail", fj["cause"]["derived"]["cause"])
         self.assertEqual(["verilator-tb"], fj["outcome"]["failed_checks"])
 
+    def test_rtl_patch_profiles_and_env_overrides(self):
+        saved = {k: os.environ.get(k) for k in (
+            "WORKER_SLM_RTL_PATCH_EDGE_URL", "WORKER_SLM_RTL_PATCH_EDGE_MODEL",
+            "WORKER_SLM_RTL_PATCH_CLUSTER_URL", "WORKER_SLM_RTL_PATCH_CLUSTER_MODEL",
+        )}
+        try:
+            for k in saved:
+                os.environ.pop(k, None)
+            pe = harness_module.resolve_slm_profile({"profile": "edge-ollama-rtl-patch-q8"})
+            self.assertEqual("http://127.0.0.1:11435/v1", pe["base_url"])
+            self.assertEqual("slic-rtl-patch-q8", pe["model"])
+            self.assertEqual("Q8_0", pe["precision"])
+            pc = harness_module.resolve_slm_profile({"profile": "cluster-vllm-rtl-patch-bf16"})
+            self.assertEqual("http://127.0.0.1:8039/v1", pc["base_url"])
+            self.assertEqual("rtl_patch", pc["model"])
+            self.assertEqual("bfloat16", pc["precision"])
+            os.environ["WORKER_SLM_RTL_PATCH_EDGE_URL"] = "http://127.0.0.1:23333/v1"
+            os.environ["WORKER_SLM_RTL_PATCH_EDGE_MODEL"] = "custom-patch"
+            po = harness_module.resolve_slm_profile({"profile": "edge-ollama-rtl-patch-q8"})
+            self.assertEqual("http://127.0.0.1:23333/v1", po["base_url"])
+            self.assertEqual("custom-patch", po["model"])
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_rtl_patch_negative_controls(self):
+        for label, raw, expect in [
+            ("missing", "<think>hi</think><patch><search>no_such_line</search><replace>x</replace></patch>", "SEARCH_NOT_FOUND"),
+            ("ambig", "<think>hi</think><patch><search>i</search><replace>j</replace></patch>", "SEARCH_AMBIGUOUS"),
+            ("forbid", "<think>hi</think><patch><search>therm_out[i] = (int'(bin_in) >= i);</search><replace>$finish;</replace></patch>", "FORBIDDEN_DUT_CONSTRUCT"),
+            ("trail", "<think>hi</think><patch><search>therm_out[i] = (int'(bin_in) >= i);</search><replace>therm_out[i] = (int'(bin_in) > i);</replace></patch> trailing", "TRAILING_TEXT"),
+        ]:
+            _, _, err = harness_module.parse_and_apply_rtl_patch(BUGGY_SV, raw, "therm_dec", think_prefilled=False)
+            self.assertIsNotNone(err, label)
+            self.assertIn(expect, err, "%s: %s" % (label, err))
+
+    def test_rtl_patch_positive_end_to_end_with_tb_excerpt_and_vcd(self):
+        write(
+            os.path.join(self.repo, "tb_therm_dec.sv"),
+            "module tb_therm_dec;\n  initial begin\n    // FAIL: therm_mismatch\n    $fatal(1, \"therm mismatch\");\n  end\nendmodule\n",
+        )
+        write(
+            os.path.join(self.repo, "trace.vcd"),
+            "$scope module tb_therm_dec $end\n$var wire 1 ! clk $end\n$var wire 3 \" bin_in $end\n"
+            "$upscope $end\n$enddefinitions $end\n#0\n0!\nb000 \"\n#5\n1!\nb011 \"\n",
+        )
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "add tb and vcd")
+        seen = []
+
+        def handle(body):
+            seen.append(body["messages"][1]["content"])
+            return 200, {
+                "model": "slic-rtl-patch-q8",
+                "usage": {"total_tokens": 90},
+                "choices": [{"message": {
+                    "content": (
+                        "Off-by-one comparison.</think>"
+                        "<patch>\n<search>\ntherm_out[i] = (int'(bin_in) >= i);\n</search>\n"
+                        "<replace>\ntherm_out[i] = (int'(bin_in) > i);\n</replace>\n</patch>"
+                    ),
+                }}],
+            }
+
+        url = self._start_mock(handle)
+        c = load_contract(self._write_contract({
+            "schema": 1, "id": "rtl-patch-ok", "kind": "maintenance",
+            "goal": "Fix off-by-one bug in therm_dec.sv", "repo": self.repo,
+            "editable": ["therm_dec.sv"], "protected": ["tb_therm_dec.sv"],
+            "rtl": {
+                "dut_file": "therm_dec.sv", "module_name": "therm_dec",
+                "protocol": "rtl_patch", "tb_file": "tb_therm_dec.sv", "vcd_file": "trace.vcd",
+            },
+            "gates": [{"name": "verilator-tb", "run": [sys.executable, "check_rtl.py"],
+                       "acceptance": True, "protects": ["check_rtl.py", "tb_therm_dec.sv"]}],
+            "budget": {"rounds": 2, "usd": 1.0, "minutes": 5},
+            "harness": {"profile": "edge-ollama-rtl-patch-q8", "base_url": url},
+        }, "rtl-patch-ok.json"))
+        out = Run(c, self.state).execute()
+        self.assertEqual("ready-for-review", out["status"], out)
+        self.assertEqual("edge-ollama-rtl-patch-q8", out["harness_profile"])
+        self.assertIn("<TB_EXCERPT>", seen[0])
+        self.assertIn("<WAVEFORM_WINDOW>", seen[0])
+        self.assertIn("<patch>", seen[0])
+
+    def test_rtl_patch_two_tier_fallback_escalation(self):
+        calls = {"primary": 0, "fallback": 0}
+
+        def h_pri(body):
+            calls["primary"] += 1
+            return 200, {
+                "model": "slic-rtl-patch-q8", "usage": {"total_tokens": 40},
+                "choices": [{"message": {
+                    "content": "wrong hunk</think><patch><search>no_match_%d</search><replace>x</replace></patch>" % calls["primary"],
+                }}],
+            }
+
+        def h_fb(body):
+            calls["fallback"] += 1
+            return 200, {
+                "model": "gpt-oss-120b", "usage": {"total_tokens": 60},
+                "choices": [{"message": {
+                    "content": (
+                        "<think>fix >= to ></think>"
+                        "<patch><search>therm_out[i] = (int'(bin_in) >= i);</search>"
+                        "<replace>therm_out[i] = (int'(bin_in) > i);</replace></patch>"
+                    ),
+                }}],
+            }
+
+        u_pri = self._start_mock(h_pri)
+        u_fb = self._start_mock(h_fb)
+        c = load_contract(self._write_contract({
+            "schema": 1, "id": "rtl-patch-fb", "kind": "maintenance",
+            "goal": "Fix off-by-one bug in therm_dec.sv", "repo": self.repo,
+            "editable": ["therm_dec.sv"], "protected": ["tb_therm_dec.sv"],
+            "rtl": {"dut_file": "therm_dec.sv", "module_name": "therm_dec", "protocol": "rtl_patch"},
+            "gates": [{"name": "verilator-tb", "run": [sys.executable, "check_rtl.py"],
+                       "acceptance": True, "protects": ["check_rtl.py", "tb_therm_dec.sv"]}],
+            "budget": {"rounds": 4, "usd": 1.0, "minutes": 5},
+            "harness": {
+                "profile": "edge-ollama-rtl-patch-q8", "base_url": u_pri,
+                "fallback": {
+                    "after_rounds": 2, "base_url": u_fb, "model": "gpt-oss-120b",
+                    "endpoint": "local", "protocol": "rtl_patch",
+                },
+            },
+        }, "rtl-patch-fb.json"))
+        out = Run(c, self.state).execute()
+        self.assertEqual("ready-for-review", out["status"], out)
+        with open(os.path.join(self.state, out["run"], "outcome.json"), encoding="utf-8") as fh:
+            oc = json.load(fh)
+        self.assertTrue(oc["escalated"])
+        self.assertEqual(2, oc["primary_rounds"])
+        self.assertEqual(1, oc["fallback_rounds"])
+        self.assertEqual("gpt-oss-120b", oc["fallback_model"])
+        self.assertEqual(2, calls["primary"])
+        self.assertEqual(1, calls["fallback"])
+
 
 if __name__ == "__main__":
     unittest.main()

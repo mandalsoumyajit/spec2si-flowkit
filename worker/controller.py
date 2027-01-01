@@ -200,8 +200,17 @@ def load_contract(path):
                 and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", rtl["module_name"]) is not None,
                 "rtl.module_name must be a valid SystemVerilog identifier")
         rtl.setdefault("protocol", "rtl_xml")
-        require(rtl["protocol"] in ("rtl_xml", "json"),
-                "rtl.protocol must be 'rtl_xml' or 'json'")
+        require(rtl["protocol"] in ("rtl_xml", "rtl_patch", "json"),
+                "rtl.protocol must be 'rtl_xml', 'rtl_patch', or 'json'")
+        for ctx_key in ("tb_file", "vcd_file"):
+            if rtl.get(ctx_key) is not None:
+                cv = rtl[ctx_key]
+                require(isinstance(cv, str) and cv.strip(),
+                        "rtl.%s must be a non-empty relative path" % ctx_key)
+                nc = cv.replace("\\", "/").strip()
+                require(not os.path.isabs(nc) and ".." not in nc.split("/"),
+                        "rtl.%s %r must stay inside the repository" % (ctx_key, cv))
+                rtl[ctx_key] = nc
         rtl.setdefault("spec_summary", c["goal"])
     h = c.setdefault("harness", {})
     explicit_name = "name" in h
@@ -211,10 +220,10 @@ def load_contract(path):
         allow_slm = (
             c["kind"] == "sizing"
             or (c["kind"] == "maintenance" and isinstance(c.get("rtl"), dict)
-                and c["rtl"].get("protocol", "rtl_xml") == "rtl_xml")
+                and c["rtl"].get("protocol", "rtl_xml") in ("rtl_xml", "rtl_patch"))
         )
         require(allow_slm,
-                "local-SLM backend profiles are restricted strictly to kind='sizing' or bounded rtl_xml maintenance contracts")
+                "local-SLM backend profiles are restricted strictly to kind='sizing' or bounded rtl_xml/rtl_patch maintenance contracts")
         if not explicit_name:
             h["name"] = "openai-compat"
         require(h["name"] == "openai-compat",
@@ -278,7 +287,7 @@ def load_contract(path):
             require(fb["protocol"] in ("slic_xml", "json"), "harness.fallback.protocol invalid for sizing")
         elif c["kind"] == "maintenance" and isinstance(c.get("rtl"), dict):
             fb.setdefault("protocol", c["rtl"].get("protocol", "rtl_xml"))
-            require(fb["protocol"] in ("rtl_xml", "json"), "harness.fallback.protocol invalid for rtl maintenance")
+            require(fb["protocol"] in ("rtl_xml", "rtl_patch", "json"), "harness.fallback.protocol invalid for rtl maintenance")
         else:
             fb.setdefault("protocol", "json")
         if fb.get("api_key_file") is not None:
@@ -889,14 +898,41 @@ class Run:
             "CRITICAL: Do not generate any text after the </action> tag.",
         ])
 
-    def _rtl_system_prompt(self):
+    def _rtl_system_prompt(self, protocol="rtl_xml"):
+        if protocol == "rtl_patch":
+            return (
+                "You are an expert ASIC RTL designer. Use the clean simulation failure log, read-only "
+                "testbench excerpt, and waveform window to fix the module with minimal exact "
+                "<patch><search>...</search><replace>...</replace></patch> hunks. Do not use "
+                "$finish/$stop/$fatal/$exit/force/release inside the DUT."
+            )
         return (
             "You are an expert ASIC RTL designer. Fix the single SystemVerilog module to satisfy "
             "its specification and pass the independent protected testbench. Do not use simulation "
             "control directives ($finish/$stop/$fatal/force) inside the DUT."
         )
 
-    def _rtl_prompt(self, last_gates):
+    def _read_vcd_safe(self, path, max_bytes=524288, tail_bytes=262144):
+        try:
+            sz = os.path.getsize(path)
+            if sz <= max_bytes:
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    return fh.read()
+            hdr = []
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                for ln in fh:
+                    hdr.append(ln)
+                    if "$enddefinitions" in ln:
+                        break
+            with open(path, "rb") as fh:
+                fh.seek(max(0, sz - tail_bytes))
+                tail = fh.read().decode("utf-8", errors="replace")
+            idx = tail.find("\n#")
+            return "".join(hdr) + (tail[idx + 1:] if idx >= 0 else "")
+        except OSError:
+            return ""
+
+    def _rtl_prompt(self, last_gates, protocol="rtl_xml"):
         c = self.c
         rtl = c["rtl"]
         dut_path = os.path.join(self.wt, *rtl["dut_file"].split("/"))
@@ -910,25 +946,56 @@ class Run:
             if not g["passed"]:
                 tail = (g.get("tail") or "").strip()[-1500:]
                 err_parts.append("%s FAIL:\n%s" % (g["name"], tail))
-        err_block = ("\n<LAST_ERROR>\n%s\n</LAST_ERROR>\n" % "\n".join(err_parts)) if err_parts else ""
-        return "\n".join([
+        sim_out = "\n".join(err_parts)
+        parts = [
             "Step %d/%d. Task: %s (%s)" % (len(self.rounds) + 1, c["budget"]["rounds"], c["id"], rtl["module_name"]),
             "SPEC: %s" % rtl.get("spec_summary", c["goal"]),
-            err_block,
-            "<CURRENT_DUT>",
-            dut_src,
-            "</CURRENT_DUT>",
-            "1. Reasoning Phase: Enclose your diagnosis inside <think> </think> tags.",
-            "2. Patch Phase: Output the full corrected module inside <rtl> </rtl> tags.",
-            "CRITICAL: Do not emit any text after the closing </rtl> tag.",
-        ])
+        ]
+        if sim_out:
+            parts.append("<LAST_ERROR>\n%s\n</LAST_ERROR>" % sim_out)
+            tb_rel = rtl.get("tb_file")
+            if tb_rel:
+                tb_p = os.path.join(self.wt, *tb_rel.split("/"))
+                if os.path.isfile(tb_p):
+                    try:
+                        with open(tb_p, "r", encoding="utf-8", errors="replace") as fh:
+                            tb_ex = harness_module.extract_tb_failure_excerpt(fh.read(), sim_out)
+                        if tb_ex:
+                            parts.append("<TB_EXCERPT>\n%s\n</TB_EXCERPT>" % tb_ex)
+                    except OSError:
+                        pass
+            vcd_rel = rtl.get("vcd_file")
+            if vcd_rel:
+                vcd_p = os.path.join(self.wt, *vcd_rel.split("/"))
+                if os.path.isfile(vcd_p):
+                    vw = harness_module.format_vcd_window(self._read_vcd_safe(vcd_p))
+                    if vw:
+                        parts.append("<WAVEFORM_WINDOW>\n%s\n</WAVEFORM_WINDOW>" % vw)
+        parts.append("<CURRENT_DUT>\n%s\n</CURRENT_DUT>" % dut_src)
+        if protocol == "rtl_patch":
+            parts.append(
+                "1. Reasoning Phase: Enclose your diagnosis inside <think> </think> tags.\n"
+                "2. Patch Phase: Emit one or more minimal exact search/replace hunks inside <patch>:\n"
+                "<patch>\n<search>\nexact lines from CURRENT_DUT\n</search>\n"
+                "<replace>\ncorrected lines\n</replace>\n</patch>\n"
+                "CRITICAL: Each <search> must match uniquely once. Do not emit any text after </patch>."
+            )
+        else:
+            parts.append(
+                "1. Reasoning Phase: Enclose your diagnosis inside <think> </think> tags.\n"
+                "2. Patch Phase: Output the full corrected module inside <rtl> </rtl> tags.\n"
+                "CRITICAL: Do not emit any text after the closing </rtl> tag."
+            )
+        return "\n\n".join(parts)
 
-    def prompt(self, last_gates):
+    def prompt(self, last_gates, active_protocol=None):
         c = self.c
         if c["kind"] == "sizing" and c["sizing"].get("protocol", "slic_xml") == "slic_xml":
             return self._sizing_prompt(last_gates)
-        if c["kind"] == "maintenance" and isinstance(c.get("rtl"), dict) and c["rtl"].get("protocol", "rtl_xml") == "rtl_xml":
-            return self._rtl_prompt(last_gates)
+        if c["kind"] == "maintenance" and isinstance(c.get("rtl"), dict):
+            rproto = active_protocol or c["rtl"].get("protocol", "rtl_xml")
+            if rproto in ("rtl_xml", "rtl_patch"):
+                return self._rtl_prompt(last_gates, protocol=rproto)
         lines = []
         if getattr(self, "skill_text", ""):
             lines += [self.skill_text.rstrip(), "", "---", ""]
@@ -1283,7 +1350,12 @@ class Run:
             else:
                 self.primary_rounds += 1
                 active_h = h
-            args = (active_h["name"], self.prompt(last), self.wt, per_round,
+            active_proto = None
+            if using_fb and fb.get("protocol"):
+                active_proto = fb["protocol"]
+            elif self.c["kind"] == "maintenance" and isinstance(self.c.get("rtl"), dict):
+                active_proto = self.c["rtl"].get("protocol", "rtl_xml")
+            args = (active_h["name"], self.prompt(last, active_protocol=active_proto), self.wt, per_round,
                     active_h["round_timeout"], record_dir, active_h.get("model"))
             kw = {}
             if self.c["replay"]:
@@ -1302,8 +1374,8 @@ class Run:
                         rtl_cfg = dict(self.c["rtl"])
                         if using_fb and fb.get("protocol"):
                             rtl_cfg["protocol"] = fb["protocol"]
-                        if rtl_cfg.get("protocol", "rtl_xml") == "rtl_xml":
-                            rtl_cfg["_system_prompt"] = self._rtl_system_prompt()
+                        if rtl_cfg.get("protocol", "rtl_xml") in ("rtl_xml", "rtl_patch"):
+                            rtl_cfg["_system_prompt"] = self._rtl_system_prompt(rtl_cfg.get("protocol", "rtl_xml"))
                         else:
                             h_cfg["_editable_files"] = self._editable_snapshots()
                         h_cfg["_rtl"] = rtl_cfg

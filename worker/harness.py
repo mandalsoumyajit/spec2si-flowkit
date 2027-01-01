@@ -69,6 +69,26 @@ SLM_PROFILES = {
         "precision": "bfloat16",
         "think_prefilled": True,
     },
+    "edge-ollama-rtl-patch-q8": {
+        "base_url_env": "WORKER_SLM_RTL_PATCH_EDGE_URL",
+        "default_base_url": "http://127.0.0.1:11435/v1",
+        "model_env": "WORKER_SLM_RTL_PATCH_EDGE_MODEL",
+        "default_model": "slic-rtl-patch-q8",
+        "endpoint": "local",
+        "disclosure": "onsite-only",
+        "precision": "Q8_0",
+        "think_prefilled": True,
+    },
+    "cluster-vllm-rtl-patch-bf16": {
+        "base_url_env": "WORKER_SLM_RTL_PATCH_CLUSTER_URL",
+        "default_base_url": "http://127.0.0.1:8039/v1",
+        "model_env": "WORKER_SLM_RTL_PATCH_CLUSTER_MODEL",
+        "default_model": "rtl_patch",
+        "endpoint": "local",
+        "disclosure": "onsite-only",
+        "precision": "bfloat16",
+        "think_prefilled": True,
+    },
 }
 
 _ENG_SUFFIXES = (
@@ -86,6 +106,9 @@ _ENG_NUM_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(meg|
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.S | re.I)
 _ACTION_RE = re.compile(r"<action>(.*?)</action>", re.S | re.I)
 _RTL_RE = re.compile(r"<rtl>(.*?)</rtl>", re.S | re.I)
+_PATCH_RE = re.compile(r"<patch>(.*?)</patch>", re.S | re.I)
+_SEARCH_RE = re.compile(r"<search>(.*?)</search>", re.S | re.I)
+_REPLACE_RE = re.compile(r"<replace>(.*?)</replace>", re.S | re.I)
 _FORBIDDEN_DUT_RE = re.compile(r"\$(?:finish|stop|fatal|exit)\b|\bforce\b|\brelease\b", re.I)
 _ACT_PCT_RE = re.compile(
     r"^\s*(increase|decrease)\s+(?:(@\d+)\s+)?([A-Za-z][A-Za-z0-9_]*)\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+))%\s*$",
@@ -334,6 +357,179 @@ def parse_rtl_xml(raw_text, module_name, think_prefilled=True):
     if _FORBIDDEN_DUT_RE.search(code):
         return None, think_text, "FORBIDDEN_DUT_CONSTRUCT: DUT must not contain $finish/$stop/$fatal/$exit/force/release"
     return code, think_text, None
+
+
+def parse_and_apply_rtl_patch(dut_source, raw_text, module_name, think_prefilled=True):
+    """Apply localized `<think>...</think><patch><search>...</search><replace>...</replace></patch>` hunks.
+
+    Each `<search>` block must match uniquely once in `dut_source`. Enforces module boundary
+    and anti-cheat DUT guardrails. Returns `(updated_code_or_None, think_text, error_or_None)`.
+    """
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return None, "", "MALFORMED_XML: empty response from SLM"
+    text = raw_text
+    if think_prefilled and not text.lstrip().lower().startswith("<think>"):
+        text = "<think>\n" + text
+    think_m = _THINK_RE.search(text)
+    if not think_m:
+        return None, "", "MISSING_THINK_TAG: missing <think>...</think> block"
+    think_text = think_m.group(1).strip()
+    matches = list(_PATCH_RE.finditer(text))
+    if not matches:
+        return None, think_text, "MALFORMED_XML: missing <patch>...</patch> block"
+    last_m = matches[-1]
+    if text[last_m.end():].strip():
+        return None, think_text, "TRAILING_TEXT: unexpected text after closing </patch> tag"
+    body = last_m.group(1)
+    searches = _SEARCH_RE.findall(body)
+    replaces = _REPLACE_RE.findall(body)
+    if not searches or len(searches) != len(replaces):
+        return None, think_text, "MALFORMED_PATCH: requires matching <search>/<replace> pairs"
+    updated = dut_source
+    for idx, (s_raw, r_raw) in enumerate(zip(searches, replaces), 1):
+        s_txt = s_raw.strip("\r\n")
+        r_txt = r_raw.strip("\r\n")
+        if not s_txt:
+            return None, think_text, "EMPTY_SEARCH: hunk %d has empty <search>" % idx
+        if _FORBIDDEN_DUT_RE.search(r_txt):
+            return None, think_text, "FORBIDDEN_DUT_CONSTRUCT: hunk %d introduces banned simulation directive" % idx
+        cnt = updated.count(s_txt)
+        if cnt == 0:
+            return None, think_text, "SEARCH_NOT_FOUND: hunk %d <search> text not found in DUT" % idx
+        if cnt > 1:
+            return None, think_text, "SEARCH_AMBIGUOUS: hunk %d <search> matched %d locations (must be unique)" % (idx, cnt)
+        updated = updated.replace(s_txt, r_txt, 1)
+    if not re.search(r"\bmodule\s+%s\b" % re.escape(module_name), updated):
+        return None, think_text, "MISSING_MODULE: expected module %r" % (module_name,)
+    if "endmodule" not in updated:
+        return None, think_text, "MISSING_ENDMODULE: missing endmodule keyword"
+    if _FORBIDDEN_DUT_RE.search(updated):
+        return None, think_text, "FORBIDDEN_DUT_CONSTRUCT: DUT must not contain $finish/$stop/$fatal/$exit/force/release"
+    return updated, think_text, None
+
+
+def extract_tb_failure_excerpt(tb_src, sim_out, context_lines=10, max_lines=32):
+    """Extract a concise read-only testbench snippet around the reported failing line or token."""
+    lines = tb_src.splitlines()
+    if not lines:
+        return ""
+    # Priority 1: explicit `<tb_file>:<line>` reported by Verilator %Fatal/%Error.
+    lm = re.search(r"\.sv[h]?:(\d+)(?::|\b)", sim_out or "")
+    if lm:
+        ln = max(1, min(int(lm.group(1)), len(lines)))
+        lo = max(0, ln - 1 - context_lines)
+        hi = min(len(lines), ln + context_lines)
+        span = lines[lo:hi][:max_lines]
+        return "\n".join("%4d: %s" % (lo + i + 1, s) for i, s in enumerate(span))
+    # Priority 2: token after `FAIL:` or `MISMATCH`.
+    fm = re.search(r"(?i)(?:FAIL|MISMATCH)[:\s]+([A-Za-z0-9_]+)", sim_out or "")
+    if fm:
+        tok = fm.group(1)
+        for i, s in enumerate(lines):
+            if tok in s:
+                lo = max(0, i - context_lines // 2)
+                hi = min(len(lines), i + context_lines)
+                span = lines[lo:hi][:max_lines]
+                return "\n".join("%4d: %s" % (lo + k + 1, ln_txt) for k, ln_txt in enumerate(span))
+    # Priority 3: first line containing FAIL/ERROR/$fatal/$stop/bad.
+    for i, s in enumerate(lines):
+        if re.search(r"(?i)(\$fatal|\$stop|\bFAIL\b|\bERROR\b|\bbad\s*[=+])", s):
+            lo = max(0, i - context_lines // 2)
+            hi = min(len(lines), i + context_lines)
+            span = lines[lo:hi][:max_lines]
+            return "\n".join("%4d: %s" % (lo + k + 1, ln_txt) for k, ln_txt in enumerate(span))
+    span = lines[-min(max_lines, 24):]
+    start_ln = len(lines) - len(span) + 1
+    return "\n".join("%4d: %s" % (start_ln + k, ln_txt) for k, ln_txt in enumerate(span))
+
+
+def _fmt_vcd_val(bits, is_real=False):
+    if is_real:
+        return bits[:8]
+    if len(bits) <= 4 or any(c in bits for c in ("x", "z")):
+        return "b" + bits
+    try:
+        return "0x%x" % int(bits, 2)
+    except ValueError:
+        return "b" + bits
+
+
+def format_vcd_window(vcd_text, max_signals=12, last_n=8, max_chars=1200):
+    """Render the last `last_n` active VCD timestamps as a compact fixed-width ASCII table."""
+    if not vcd_text:
+        return ""
+    sym_to_name = {}
+    scope_stack = []
+    in_defs = True
+    cur_ts = 0
+    cur_vals = {}
+    ordered = []
+    for raw_ln in vcd_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if in_defs:
+            if ln.startswith("$scope "):
+                parts = ln.split()
+                if len(parts) >= 3:
+                    scope_stack.append(parts[2])
+            elif ln.startswith("$upscope"):
+                if scope_stack:
+                    scope_stack.pop()
+            elif ln.startswith("$var "):
+                parts = ln.split()
+                if len(parts) >= 5:
+                    sym = parts[3]
+                    nm = parts[4]
+                    full = ".".join(scope_stack + [nm]) if scope_stack else nm
+                    sym_to_name[sym] = full
+            elif ln.startswith("$enddefinitions"):
+                in_defs = False
+            continue
+        if ln.startswith("#"):
+            if cur_vals:
+                ordered.append((cur_ts, dict(cur_vals)))
+            try:
+                cur_ts = int(ln[1:].split()[0])
+            except ValueError:
+                pass
+        elif ln[0] in ("0", "1", "x", "X", "z", "Z"):
+            cur_vals[ln[1:]] = _fmt_vcd_val(ln[0].lower())
+        elif ln[0] in ("b", "B", "r", "R"):
+            parts = ln.split()
+            if len(parts) >= 2:
+                cur_vals[parts[1]] = _fmt_vcd_val(parts[0][1:].lower(), is_real=(ln[0] in ("r", "R")))
+    if cur_vals:
+        ordered.append((cur_ts, dict(cur_vals)))
+    if not ordered or not sym_to_name:
+        return ""
+    name_to_sym = {}
+    for sym, nm in sym_to_name.items():
+        name_to_sym.setdefault(nm, sym)
+
+    def _prio(nm):
+        low = nm.lower()
+        for rank, kw in enumerate(("clk", "rst", "state", "cnt", "err", "fail", "valid", "ready", "done", "out", "in")):
+            if kw in low:
+                return (rank, nm)
+        return (99, nm)
+
+    chosen = sorted(name_to_sym.keys(), key=_prio)[:max_signals]
+    rows = ordered[-last_n:] if last_n > 0 else ordered
+    short = [(".".join(s.split(".")[-2:]) if "." in s else s)[:12] for s in chosen]
+    widths = [
+        max(len(lbl), max(len(snap.get(name_to_sym[s], "?")) for _, snap in rows))
+        for lbl, s in zip(short, chosen)
+    ]
+    header = "%8s | %s" % ("time", " ".join(lbl.rjust(w) for lbl, w in zip(short, widths)))
+    out_lines = [header, "-" * len(header)]
+    for ts, snap in rows:
+        vals = " ".join(snap.get(name_to_sym[s], "?").rjust(w) for s, w in zip(chosen, widths))
+        out_lines.append("%8d | %s" % (ts, vals))
+    txt = "\n".join(out_lines)
+    if len(txt) > max_chars:
+        txt = txt[:max_chars].rstrip() + "\n... [truncated]"
+    return txt
 
 PROPOSAL = {
     "type": "object",
@@ -735,6 +931,63 @@ def run(name, prompt, cwd, budget_usd, timeout, record_dir, model=None, transcri
                     "action": "patch",
                     "summary": "Updated %s (%s) via <rtl> adapter" % (rtl["dut_file"], rtl["module_name"]),
                     "observations": ["Applied validated <rtl> module %s (%d bytes)" % (rtl["module_name"], len(code))],
+                    "hypotheses": hyp_lines,
+                    "files_changed": applied,
+                    "stop_reason": "",
+                    "question": "",
+                    "experiment_gate": "",
+                    "experiment_parameters": "",
+                }
+                result["ok"] = True
+                return result
+            except Exception as exc:  # noqa: BLE001
+                result["seconds"] = round(time.time() - start, 1)
+                result["error"] = str(exc)
+                return result
+        if rtl and rtl.get("protocol") == "rtl_patch":
+            sys_msg = rtl.get("_system_prompt") or (
+                "You are an expert ASIC RTL designer. Use the clean simulation failure log, read-only "
+                "testbench excerpt, and waveform window to fix the module with minimal exact "
+                "<patch><search>...</search><replace>...</replace></patch> hunks. Do not use "
+                "$finish/$stop/$fatal/$exit/force/release inside the DUT."
+            )
+            temp = float(cfg.get("temperature") if cfg.get("temperature") is not None else 0.6)
+            dut_path = os.path.join(cwd, *rtl["dut_file"].split("/"))
+            try:
+                with open(dut_path, "r", encoding="utf-8", errors="replace") as fh:
+                    cur_dut = fh.read()
+                content, tokens, data = _openai_chat(
+                    cfg,
+                    [{"role": "system", "content": sys_msg}, {"role": "user", "content": prompt}],
+                    model=model,
+                    timeout=timeout,
+                    json_mode=False,
+                    temperature=temp,
+                )
+                with open(raw, "w", encoding="utf-8") as out:
+                    out.write(json.dumps({"model": data.get("model"), "usage": data.get("usage"),
+                                          "content": content}, sort_keys=True) + "\n")
+                result["tokens"] = tokens
+                result["turns"] = 1
+                result["seconds"] = round(time.time() - start, 1)
+                code, think_text, parse_err = parse_and_apply_rtl_patch(
+                    cur_dut,
+                    content,
+                    rtl["module_name"],
+                    think_prefilled=bool(cfg.get("think_prefilled", True)),
+                )
+                if parse_err:
+                    result["error"] = parse_err
+                    return result
+                applied, edit_err = _apply_file_edits(cwd, {rtl["dut_file"]: code})
+                if edit_err:
+                    result["error"] = edit_err
+                    return result
+                hyp_lines = [think_text.splitlines()[0][:240]] if think_text else []
+                result["proposal"] = {
+                    "action": "patch",
+                    "summary": "Updated %s (%s) via <patch> adapter" % (rtl["dut_file"], rtl["module_name"]),
+                    "observations": ["Applied validated <patch> hunk(s) to %s (%d bytes)" % (rtl["module_name"], len(code))],
                     "hypotheses": hyp_lines,
                     "files_changed": applied,
                     "stop_reason": "",
