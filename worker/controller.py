@@ -211,6 +211,24 @@ def load_contract(path):
                 require(not os.path.isabs(nc) and ".." not in nc.split("/"),
                         "rtl.%s %r must stay inside the repository" % (ctx_key, cv))
                 rtl[ctx_key] = nc
+        for list_key in ("extra_rtl_files", "include_dirs"):
+            if rtl.get(list_key) is not None:
+                lv = rtl[list_key]
+                require(isinstance(lv, list) and all(isinstance(x, str) and x.strip() for x in lv),
+                        "rtl.%s must be a list of non-empty relative paths" % list_key)
+                normed = []
+                for x in lv:
+                    nx = x.replace("\\", "/").strip()
+                    require(not os.path.isabs(nx) and not re.match(r"^[A-Za-z]:", nx)
+                            and ".." not in nx.split("/"),
+                            "rtl.%s entry %r must stay inside the repository" % (list_key, x))
+                    if list_key == "extra_rtl_files":
+                        require(nx != norm_df,
+                                "rtl.extra_rtl_files must not include rtl.dut_file %r" % norm_df)
+                        require(not matches(nx, c["editable"]),
+                                "rtl.extra_rtl_files entry %r must be read-only (not in editable)" % nx)
+                    normed.append(nx)
+                rtl[list_key] = normed
         rtl.setdefault("spec_summary", c["goal"])
     h = c.setdefault("harness", {})
     explicit_name = "name" in h
@@ -887,6 +905,7 @@ class Run:
             "</FEATURES>",
             "<VALID_ACTIONS>",
             "Action format: <action>increase|decrease <target_handle> <param_name> <percentage>%</action>",
+            "  Or absolute set (for zero-initialized / discrete integer knobs): <action>set <target_handle> <param_name>=<value></action>",
             "  Example: <action>increase %s %s 15%%</action>" % (ex_h, ex_p),
             "Percentage range: 1-500% (each parameter may appear at most once per turn; do not repeat the same action).",
             "Bounds rule: keep every updated parameter value strictly within its listed [min, max] range.",
@@ -951,6 +970,13 @@ class Run:
             "Step %d/%d. Task: %s (%s)" % (len(self.rounds) + 1, c["budget"]["rounds"], c["id"], rtl["module_name"]),
             "SPEC: %s" % rtl.get("spec_summary", c["goal"]),
         ]
+        if rtl.get("extra_rtl_files") or rtl.get("include_dirs"):
+            ro_lines = []
+            if rtl.get("extra_rtl_files"):
+                ro_lines.append("extra_rtl_files: " + ", ".join(rtl["extra_rtl_files"]))
+            if rtl.get("include_dirs"):
+                ro_lines.append("include_dirs: " + ", ".join(rtl["include_dirs"]))
+            parts.append("READ_ONLY_CONTEXT (do not modify): " + " | ".join(ro_lines))
         if sim_out:
             parts.append("<LAST_ERROR>\n%s\n</LAST_ERROR>" % sim_out)
             tb_rel = rtl.get("tb_file")

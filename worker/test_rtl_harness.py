@@ -464,6 +464,48 @@ class TestRtlXmlHarness(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_multifile_rtl_contract_validation_and_refusals(self):
+        base_gate = [{"name": "rtl", "run": [sys.executable, "check_rtl.py"], "acceptance": True}]
+        write(os.path.join(self.repo, "helper.v"), "module helper; endmodule\n")
+        os.makedirs(os.path.join(self.repo, "inc"), exist_ok=True)
+        write(os.path.join(self.repo, "inc", "defs.vh"), "`define W 4\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "add helper")
+
+        c = load_contract(self._write_contract({
+            "schema": 1, "id": "rtl-mf-ok", "kind": "maintenance",
+            "goal": "Fix therm_dec.sv with read-only helper", "repo": self.repo,
+            "editable": ["therm_dec.sv"], "protected": ["tb_therm_dec.sv", "helper.v"],
+            "rtl": {
+                "dut_file": "therm_dec.sv", "module_name": "therm_dec", "protocol": "rtl_patch",
+                "extra_rtl_files": ["helper.v"], "include_dirs": ["inc"],
+            },
+            "gates": base_gate, "budget": {"rounds": 2, "usd": 1.0, "minutes": 5},
+            "harness": {"profile": "edge-ollama-rtl-patch-q8"},
+        }, "rtl-mf-ok.json"))
+        self.assertEqual(["helper.v"], c["rtl"]["extra_rtl_files"])
+        self.assertEqual(["inc"], c["rtl"]["include_dirs"])
+
+        # Refusal: traversal in extra_rtl_files.
+        with self.assertRaisesRegex(Refusal, "inside the repository"):
+            load_contract(self._write_contract({
+                "schema": 1, "id": "rtl-mf-esc", "kind": "maintenance",
+                "goal": "bad", "repo": self.repo, "editable": ["therm_dec.sv"],
+                "rtl": {"dut_file": "therm_dec.sv", "extra_rtl_files": ["../evil.v"]},
+                "gates": base_gate, "budget": {"rounds": 2, "usd": 1.0, "minutes": 5},
+                "harness": {"profile": "edge-ollama-rtl-patch-q8"},
+            }, "rtl-mf-esc.json"))
+
+        # Refusal: extra_rtl_files overlaps dut_file.
+        with self.assertRaisesRegex(Refusal, "must not include rtl.dut_file"):
+            load_contract(self._write_contract({
+                "schema": 1, "id": "rtl-mf-dup", "kind": "maintenance",
+                "goal": "bad", "repo": self.repo, "editable": ["therm_dec.sv"],
+                "rtl": {"dut_file": "therm_dec.sv", "extra_rtl_files": ["therm_dec.sv"]},
+                "gates": base_gate, "budget": {"rounds": 2, "usd": 1.0, "minutes": 5},
+                "harness": {"profile": "edge-ollama-rtl-patch-q8"},
+            }, "rtl-mf-dup.json"))
+
 
 if __name__ == "__main__":
     unittest.main()

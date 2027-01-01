@@ -465,6 +465,66 @@ class TestSlmProfilesAndSizingContracts(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(run_dir, "failure.json")))
         self.assertTrue(os.path.isfile(os.path.join(run_dir, "failure.md")))
 
+    def test_zero_start_integer_knob_set_verb_positive_and_oob_negative(self):
+        write(os.path.join(self.repo, "knobs.json"), json.dumps({"n_spacer": 0}) + "\n")
+        write(
+            os.path.join(self.repo, "check_spacer.py"),
+            "import json, sys\n"
+            "d = json.load(open('knobs.json'))\n"
+            "ok = (d['n_spacer'] >= 1 and d['n_spacer'] <= 4)\n"
+            "print('n_spacer=%s ok=%s' % (d['n_spacer'], ok))\n"
+            "sys.exit(0 if ok else 1)\n",
+        )
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "add zero-start knob")
+
+        seen_prompts = []
+
+        def handle_ok(body):
+            seen_prompts.append(body["messages"][1]["content"])
+            return 200, {
+                "model": "slic-pvt60-q8", "usage": {"total_tokens": 50},
+                "choices": [{"message": {
+                    "content": "<think>n_spacer starts at 0 so use set.</think><action>set @1 n_spacer=1</action>",
+                }}],
+            }
+
+        u_ok = self._start_mock_slm(handle_ok)
+        c_ok = load_contract(self._write_contract({
+            "schema": 1, "id": "spacer-set-ok", "kind": "sizing",
+            "goal": "n_spacer in [1, 4]", "repo": self.repo,
+            "editable": ["knobs.json"],
+            "sizing": {"param_file": "knobs.json", "protocol": "slic_xml", "bounds": {"n_spacer": [0, 4]}},
+            "gates": [{"name": "spacer", "run": [sys.executable, "check_spacer.py"], "acceptance": True}],
+            "budget": {"rounds": 2, "usd": 1.0, "minutes": 5},
+            "harness": {"profile": "edge-ollama-q8", "base_url": u_ok},
+        }, name="spacer-set-ok.json"))
+        out_ok = Run(c_ok, self.state).execute()
+        self.assertEqual("ready-for-review", out_ok["status"], out_ok)
+        self.assertIn("set <target_handle> <param_name>=<value>", seen_prompts[0])
+
+        def handle_oob(body):
+            return 200, {
+                "model": "slic-pvt60-q8", "usage": {"total_tokens": 50},
+                "choices": [{"message": {
+                    "content": "<think>try big value</think><action>set @1 n_spacer=99</action>",
+                }}],
+            }
+
+        u_oob = self._start_mock_slm(handle_oob)
+        c_oob = load_contract(self._write_contract({
+            "schema": 1, "id": "spacer-set-oob", "kind": "sizing",
+            "goal": "n_spacer in [1, 4]", "repo": self.repo,
+            "editable": ["knobs.json"],
+            "sizing": {"param_file": "knobs.json", "protocol": "slic_xml", "bounds": {"n_spacer": [0, 4]}},
+            "gates": [{"name": "spacer", "run": [sys.executable, "check_spacer.py"], "acceptance": True}],
+            "budget": {"rounds": 1, "usd": 1.0, "minutes": 5},
+            "harness": {"profile": "edge-ollama-q8", "base_url": u_oob},
+        }, name="spacer-set-oob.json"))
+        out_oob = Run(c_oob, self.state).execute()
+        self.assertEqual("stopped", out_oob["status"])
+        self.assertEqual("bounds", out_oob["stage"])
+
 
 if __name__ == "__main__":
     unittest.main()
