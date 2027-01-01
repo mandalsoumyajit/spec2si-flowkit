@@ -120,6 +120,18 @@ tracked cluster gates, and `jobs/failure.py` failure reports stay enforced:
 | `cluster-vllm-rtl-bf16` | `http://127.0.0.1:8037/v1` (`WORKER_SLM_RTL_CLUSTER_URL`) | `slic-rtl-grpo` (`WORKER_SLM_RTL_CLUSTER_MODEL`) | `bfloat16` | Cluster batch `vLLM` endpoint (`rtl_xml` maintenance) |
 | `edge-ollama-rtl-patch-q8` | `http://127.0.0.1:11435/v1` (`WORKER_SLM_RTL_PATCH_EDGE_URL`) | `slic-rtl-patch-q8` (`WORKER_SLM_RTL_PATCH_EDGE_MODEL`) | `Q8_0` | Offline laptop AMD Radeon 890M (`rtl_patch` maintenance) |
 | `cluster-vllm-rtl-patch-bf16` | `http://127.0.0.1:8039/v1` (`WORKER_SLM_RTL_PATCH_CLUSTER_URL`) | `rtl_patch` (`WORKER_SLM_RTL_PATCH_CLUSTER_MODEL`) | `bfloat16` | Cluster batch `vLLM` multi-LoRA endpoint (`rtl_patch` maintenance) |
+| `cluster-vllm-unified-analog` | `http://127.0.0.1:8038/v1` (`WORKER_SLM_UNIFIED_URL`) | `analog_pvt` (`WORKER_SLM_UNIFIED_ANALOG_MODEL`) | `bfloat16` | Shared single-server 4-route `vLLM` base (`sizing`) |
+| `cluster-vllm-unified-pd` | `http://127.0.0.1:8038/v1` (`WORKER_SLM_UNIFIED_URL`) | `pd` (`WORKER_SLM_UNIFIED_PD_MODEL`) | `bfloat16` | Shared single-server 4-route `vLLM` `r=64` adapter (`pd`) |
+| `cluster-vllm-unified-rtl-v2` | `http://127.0.0.1:8038/v1` (`WORKER_SLM_UNIFIED_URL`) | `rtl_v2` (`WORKER_SLM_UNIFIED_RTL_V2_MODEL`) | `bfloat16` | Shared single-server 4-route `vLLM` `r=64` adapter (`rtl_xml`) |
+| `cluster-vllm-unified-rtl-patch` | `http://127.0.0.1:8038/v1` (`WORKER_SLM_UNIFIED_URL`) | `rtl_patch` (`WORKER_SLM_UNIFIED_RTL_PATCH_MODEL`) | `bfloat16` | Shared single-server 4-route `vLLM` `r=64` adapter (`rtl_patch`) |
+
+Unified single-server 4-route `vLLM` launch example (one GPU, one `slic4b_grpo_pvt_s60` base, three exact lossless `r=64` LoRA adapters):
+
+```bash
+vllm serve <BASE_MERGED_BF16> --served-model-name analog_pvt --port 8038 --dtype bfloat16 \
+  --language-model-only --enable-lora --max-lora-rank 64 --max-loras 4 \
+  --lora-modules pd=<LORA_PD_R64> rtl_v2=<LORA_RTL_V2_R64> rtl_patch=<LORA_RTL_PATCH_R64>
+```
 
 Bounded single-module RTL repair contracts (`"kind": "maintenance"` with an `"rtl"` block: `dut_file`, optional `module_name`, `protocol: "rtl_xml"` or `"rtl_patch"`, optional read-only `tb_file` and `vcd_file`, `spec_summary`) also accept local-SLM profiles. `rtl_xml` uses `<think>...</think><rtl>...</rtl>` full-module output; `rtl_patch` uses localized `<think>...</think><patch><search>...</search><replace>...</replace></patch>` hunks (each `<search>` must match uniquely once) paired with read-only `<TB_EXCERPT>` / `<WAVEFORM_WINDOW>` context snippets extracted from `tb_file` / `vcd_file` on gate failures. Both protocols enforce module boundaries and anti-cheat DUT rules (`$finish`/`$stop`/`$fatal`/`$exit`/`force`/`release` refused). Plain `maintenance` and `diagnosis` contracts continue to refuse local-SLM profiles.
 

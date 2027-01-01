@@ -422,6 +422,48 @@ class TestRtlXmlHarness(unittest.TestCase):
         self.assertEqual(2, calls["primary"])
         self.assertEqual(1, calls["fallback"])
 
+    def test_unified_multilora_profiles_and_env_override(self):
+        saved_keys = (
+            "WORKER_SLM_UNIFIED_URL",
+            "WORKER_SLM_UNIFIED_ANALOG_MODEL",
+            "WORKER_SLM_UNIFIED_PD_MODEL",
+            "WORKER_SLM_UNIFIED_RTL_V2_MODEL",
+            "WORKER_SLM_UNIFIED_RTL_PATCH_MODEL",
+        )
+        saved = {k: os.environ.get(k) for k in saved_keys}
+        try:
+            for k in saved_keys:
+                os.environ.pop(k, None)
+            expected = (
+                ("cluster-vllm-unified-analog", "analog_pvt"),
+                ("cluster-vllm-unified-pd", "pd"),
+                ("cluster-vllm-unified-rtl-v2", "rtl_v2"),
+                ("cluster-vllm-unified-rtl-patch", "rtl_patch"),
+            )
+            for profile_name, model_name in expected:
+                cfg = harness_module.resolve_slm_profile({"profile": profile_name})
+                self.assertEqual("http://127.0.0.1:8038/v1", cfg["base_url"], profile_name)
+                self.assertEqual(model_name, cfg["model"], profile_name)
+                self.assertEqual("local", cfg["endpoint"], profile_name)
+                self.assertEqual("onsite-only", cfg["disclosure"], profile_name)
+                self.assertEqual("bfloat16", cfg["precision"], profile_name)
+                self.assertTrue(cfg["think_prefilled"], profile_name)
+
+            os.environ["WORKER_SLM_UNIFIED_URL"] = "http://127.0.0.1:9099/v1"
+            os.environ["WORKER_SLM_UNIFIED_RTL_PATCH_MODEL"] = "rtl_patch_v2"
+            cfg_ovr = harness_module.resolve_slm_profile({"profile": "cluster-vllm-unified-rtl-patch"})
+            self.assertEqual("http://127.0.0.1:9099/v1", cfg_ovr["base_url"])
+            self.assertEqual("rtl_patch_v2", cfg_ovr["model"])
+            cfg_pd = harness_module.resolve_slm_profile({"profile": "cluster-vllm-unified-pd"})
+            self.assertEqual("http://127.0.0.1:9099/v1", cfg_pd["base_url"])
+            self.assertEqual("pd", cfg_pd["model"])
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
