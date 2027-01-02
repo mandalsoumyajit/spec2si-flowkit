@@ -4,7 +4,7 @@ genre: guide
 status: stable
 area: deployment
 owner: soumyajit
-updated: 2026-12-16
+updated: 2027-01-02
 summary: The site runbook every port shares: hosts, toolchain, activation, SSH, tmux practice.
 -->
 # inst.bnl.gov Compute Cluster — Resources & Access
@@ -109,13 +109,15 @@ our cluster key is not registered there. Login is the BNL password and then a Du
 the tunnel is started BY HAND and kept open in a terminal:
 
 ```powershell
-ssh -m hmac-sha2-256 -C -N -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -L 127.0.0.1:2206:asic6.inst.bnl.gov:22 -L 127.0.0.1:2207:asic7.inst.bnl.gov:22 -L 127.0.0.1:2208:asic8.inst.bnl.gov:22 -L 127.0.0.1:2209:asic9.inst.bnl.gov:22 -L 127.0.0.1:2210:asic10.inst.bnl.gov:22 -L 127.0.0.1:5902:asic6.inst.bnl.gov:5900 smandal@ssh.bnl.gov
+ssh -m hmac-sha2-256 -C -N -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -L 127.0.0.1:2206:asic6.inst.bnl.gov:22 -L 127.0.0.1:2207:asic7.inst.bnl.gov:22 -L 127.0.0.1:2208:asic8.inst.bnl.gov:22 -L 127.0.0.1:2209:asic9.inst.bnl.gov:22 -L 127.0.0.1:2210:asic10.inst.bnl.gov:22 -L 127.0.0.1:2211:exxact.inst.bnl.gov:22 -L 127.0.0.1:5902:asic6.inst.bnl.gov:5900 smandal@ssh.bnl.gov
 ```
 
-- **`127.0.0.1:22NN`** goes to asicN's sshd, for asic6–asic10 (2206–2210). Every
+- **`127.0.0.1:22NN`** goes to asicN's sshd, for asic6–asic10 (2206–2210), and
+  `127.0.0.1:2211` goes to exxact's (added 2027-01-02). Every
   connection through it logs in to that host with the normal key and no prompt, so there is
   one gateway login per tunnel, not one per command.
-- **Why these five.** They are the most-used hosts, measured on 2026-12-07:
+- **Why these six.** exxact is the GPU host, where the small-model work (`spec2si-slm`) runs.
+  The five asic hosts are the most-used hosts, measured on 2026-12-07:
   - tracked-job records: asic6 1352, asic7 529, asic8 381, asic10 335, asic9 282, and ~235–252
     each for asic1–5, which look like calibration sweeps;
   - ssh calls in agent sessions: asic6 29k, asic7 7.9k, asic8 1.6k, asic10 1.3k, asic9 448,
@@ -137,7 +139,8 @@ Match host asic6 exec "powershell -NoProfile -NonInteractive -File C:/Users/supe
     HostName 127.0.0.1
     Port 2206
     HostKeyAlias asic6.inst.bnl.gov
-# ... the same four lines for asic7 / 2207, asic8 / 2208, asic9 / 2209, asic10 / 2210
+# ... the same four lines for asic7 / 2207, asic8 / 2208, asic9 / 2209, asic10 / 2210,
+# exxact / 2211
 ```
 
 One block per host, because `Port` takes no `%` tokens. ssh skips a block's `exec` when its
@@ -172,7 +175,8 @@ new one for `127.0.0.1`. The check costs ~0.3 s per connection.
   Real check: plain `ssh asicN bash -s` through the five-forward tunnel reached
   `asic6` … `asic10.inst.bnl.gov`, each reporting its own hostname. asic5 stayed direct. A
   tracked campaign was then collected through it: `pll_sync-g4x4-1`, engineering pass.
-- **asic6–asic10 only.** Off the VPN, any other host (asic1–5, asicdesign, pmos, exxact,
+  exxact (2027-01-02): plain `ssh exxact` logged in through 2211 from Git Bash and `ssh.exe`.
+- **asic6–asic10 and exxact only.** Off the VPN, any other host (asic1–5, asicdesign, pmos,
   dgx-spark) still fails with "Could not resolve hostname". A host whose forward isn't in
   the running tunnel falls back to direct and fails the same way. A tracker profile on
   `host_policy: auto` may pick such a host when off the VPN: pass `--host asic6` (or 7–10)
